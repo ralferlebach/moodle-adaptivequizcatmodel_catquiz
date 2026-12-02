@@ -125,8 +125,10 @@ final class catquiz_item_administration implements item_administration {
             );
         }
 
+        $record = $this->attempt->get_attempt();
+        // Adapter #13: CATquiz is asked only for an attempt the host has bound to this usage.
+        self::require_host_binding($record, $this->quba, $previousquestionslot);
         try {
-            $record = $this->attempt->get_attempt();
             $meta = isset($record->id) ? ['attemptid' => (int) $record->id] : [];
             if ($meta) {
                 adaptivequizcatmodel_catquiz_note('attemptid', $meta['attemptid']);
@@ -151,6 +153,49 @@ final class catquiz_item_administration implements item_administration {
         }
 
         return item_administration_evaluation::with_next_item(next_item::from_question_id($questionid));
+    }
+
+    /**
+     * Refuses an attempt the host has not bound as this request expects (adapter #13, mod_adaptivequiz #27) - a
+     * technical error, never a stop of the test: a stop would end the attempt with a reason it does not have and
+     * finalise a measurement from a state the host does not hold.
+     *
+     * - The attempt must exist (an id).
+     * - After an answer or a timeout (a previous slot): the attempt holds this usage, saved.
+     * - Before the first question: the attempt holds no usage yet, or this one.
+     *
+     * The error carries ids only (`adapter:binding:<what>:<attempt id>:<usage id>`), no question or person data.
+     *
+     * @param mixed $record the attempt row of the host
+     * @param question_usage_by_activity $quba
+     * @param int|null $previousquestionslot
+     * @throws \moodle_exception hostbindingmissing
+     */
+    public static function require_host_binding($record, question_usage_by_activity $quba, ?int $previousquestionslot): void {
+        $attemptid = is_object($record) && isset($record->id) ? (int) $record->id : 0;
+        $bound = is_object($record) ? (int) ($record->uniqueid ?? 0) : 0;
+        $usage = ctype_digit((string) $quba->get_id()) ? (int) $quba->get_id() : 0;
+        $what = null;
+        if ($attemptid <= 0) {
+            $what = 'attempt';
+        } else if ($previousquestionslot !== null && ($bound <= 0 || $bound !== $usage)) {
+            $what = 'usage';
+        } else if ($previousquestionslot === null && $bound > 0 && $bound !== $usage) {
+            $what = 'usage';
+        }
+        if ($what === null) {
+            return;
+        }
+        if (function_exists('adaptivequizcatmodel_catquiz_note')) {
+            adaptivequizcatmodel_catquiz_note('binding', $what);
+        }
+        throw new \moodle_exception(
+            'hostbindingmissing',
+            'adaptivequizcatmodel_catquiz',
+            '',
+            null,
+            "adapter:binding:{$what}:{$attemptid}:{$usage}"
+        );
     }
 
     /**

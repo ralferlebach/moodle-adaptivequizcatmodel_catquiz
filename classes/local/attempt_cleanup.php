@@ -168,6 +168,13 @@ final class attempt_cleanup {
             return;
         }
         self::delete_cat_attempts(self::cat_attempt_ids($hostattemptids));
+        // Adapter #13 (re-audit 01.12.2026 evening, real-process test): the CAT model parameters of the attempts - this
+        // sub-plugin's own rows, written at the start - stayed behind every deletion.
+        self::step('params');
+        foreach (array_chunk(array_map('intval', $hostattemptids), self::CHUNK) as $chunk) {
+            [$insql, $inparams] = $DB->get_in_or_equal($chunk, SQL_PARAMS_NAMED, 'host');
+            $DB->delete_records_select('adaptivequiz_cat_params', "attempt $insql", $inparams);
+        }
         self::step('trace');
         if ($DB->get_manager()->table_exists('local_catquiz_trace')) {
             foreach (array_chunk(array_map('intval', $hostattemptids), self::CHUNK) as $chunk) {

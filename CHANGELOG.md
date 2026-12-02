@@ -1,5 +1,43 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120201
+
+Adapter #13 (Lebenszyklus mit mod_adaptivequiz #27). Setzt mod_adaptivequiz 2026120201 voraus; geprüft mit local_catquiz
+2026120201 und mod_adaptivequiz 2026120201.
+
+- **Abbruch eines Starts (`post_abort_attempt_callback`):** Rollt der Host einen Start zurück, nimmt der Adapter genau
+  zurück, was dieser Start außerhalb der Datenbank gesetzt hat (`local\start_compensation`):
+  - die Startzeit dieses Versuchs im Sitzungs-Cache, nur solange es noch der Wert dieses Starts ist;
+  - die Erneuerung der Fragenstatistik der Sitzung, nur wenn dieser Start sie um genau eins erhöht hat und keine
+    spätere gefolgt ist (`catscale::undo_user_question_stats_renewal()`, ab local_catquiz 2026120201; ältere Engines:
+    nicht zurückgenommen, gemeldet als „nicht bekannt“).
+  - Idempotent: Ein zweiter Aufruf findet nichts mehr und ändert nichts. Die Zeile der CAT-Parameter geht mit dem
+    Rollback des Hosts. Der Trace der Anfrage bleibt als Diagnose des gescheiterten Starts (Waisenklasse
+    `trace_orphan`, Retention von local_catquiz).
+  - Diagnose: Span `adapter:post_abort_attempt` mit `known`, `starttime`, `generation` (nur Flags).
+- **Fehlende Bindung des Hosts:** Die Item-Administration fragt CATquiz nur für einen Versuch, den der Host wie
+  erwartet gebunden hat (`catquiz_item_administration::require_host_binding()`): Versuch vorhanden; nach einer Antwort
+  oder einem Zeitablauf hält er diese Usage, gespeichert; vor der ersten Frage keine oder diese. Sonst ein technischer
+  Fehler `hostbindingmissing` (debuginfo `adapter:binding:<was>:<Versuch>:<Usage>`, nur IDs) – kein Stopp mit einem
+  Grund, den der Versuch nicht hat.
+- **Inventur (`lifecycle_inventory_callback`):** CAT-Versuche, Arbeitsstände, Parameter und Fähigkeiten, deren Versuch
+  weg ist, als Klasse `orphan` für `lifecycle::inventory()` des Hosts; je Aktivität nur die Arten, die sie nennen.
+  Liest nur (`orphan_inventory::for_lifecycle()`).
+- **Tests:** `tests/local/start_lifecycle_test.php` (4 Tests: Kompensation exakt und idempotent, echter Rollback des
+  Hosts mit den echten Callbacks, Bindung als technischer Fehler, Inventur bis `lifecycle::problems()`);
+  `catquiz_item_administration_slot_reuse_test` bindet die Usage jetzt wie der Host.
+- **Löschen räumt die CAT-Parameter auf:** `attempt_cleanup::delete_host_attempt_data()` löscht auch
+  `adaptivequiz_cat_params` (Schritt `params`). Vorher blieb die Zeile bei jeder Löschung zurück (Befund aus dem
+  Prozess-Test).
+- **Echte Prozesse:** `tests/local/lifecycle_race_test.php` mit dem echten CAT-Modell. Reset und Löschen während der
+  Auswahl (Halt bei `item:selected`), Löschen der Aktivität während eines Starts: nichts bleibt zurück. Der Test setzt
+  `CATQUIZ_TESTING_SKIP_FEEDBACK` nach sich zurück; sonst liefen die Replays danach ohne Feedback (volle Suite, 02.12.).
+- **Engine #174 DoD3:** `global_scale_running_estimate_test` prüft am Ende der echten Kette:
+  - Wurzel und Primärskala getrennt, mit Teilskalen berichtet und Wurzel nicht, wie auf der LTI-Site;
+  - Zeilen, CAT-Versuch, Bewertung und Abschluss;
+  - eine zweite Finalisierung ändert nichts, auch nicht die Schritte der Fragennutzung.
+- **Pins:** `.github/ci-partner-versions.txt` local_catquiz 2026120201, mod_adaptivequiz 2026120201.
+
 ## Interne Version 2026112701
 
 local_catquiz #177 (lineare Schreiblast). Setzt weiter mod_adaptivequiz 2026111703 voraus; geprüft mit local_catquiz

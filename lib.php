@@ -52,10 +52,51 @@ function adaptivequizcatmodel_catquiz_post_create_attempt_callback(stdClass $ada
         // the session keep theirs. An older CATquiz takes no argument and ignores it.
         adaptivequizcatmodel_catquiz_span(
             'adapter:prepare_attempt_caches',
-            fn() => catquiz_handler::prepare_attempt_caches($attemptid),
+            // What the start sets in the session cache is recorded, so a start the host rolls back takes back exactly
+            // that (adapter #13, post_abort_attempt_callback).
+            fn() => \adaptivequizcatmodel_catquiz\local\start_compensation::prepare($attemptid),
             $meta
         );
     }, $meta);
+}
+
+/**
+ * Takes back what the start of an attempt set outside the database when the host rolled the start back
+ * (mod_adaptivequiz #27, adapter #13): the start time of exactly this attempt and the renewal of the question
+ * statistics of exactly this start - each only while it is still the start's. Idempotent; never throws for a start
+ * it does not know.
+ *
+ * The rows of the start (cat model params) went with the host's rollback. The trace of the request stays as a
+ * diagnosis of the failed start; it names an attempt that does not exist and goes with the retention of local_catquiz
+ * (orphan class trace_orphan).
+ *
+ * @param stdClass $adaptivequiz
+ * @param stdClass $attemptrow the attempt row as it was inserted, with its id
+ */
+function adaptivequizcatmodel_catquiz_post_abort_attempt_callback(stdClass $adaptivequiz, stdClass $attemptrow): void {
+    $attemptid = (int) ($attemptrow->id ?? 0);
+    if ($attemptid <= 0) {
+        return;
+    }
+    $meta = ['attemptid' => $attemptid];
+    adaptivequizcatmodel_catquiz_span('adapter:post_abort_attempt', function () use ($attemptid): void {
+        $done = \adaptivequizcatmodel_catquiz\local\start_compensation::abort($attemptid);
+        // Flags only, no values: whether the start was known and what was taken back.
+        adaptivequizcatmodel_catquiz_note('known', (bool) $done['known']);
+        adaptivequizcatmodel_catquiz_note('starttime', (bool) $done['starttime']);
+        adaptivequizcatmodel_catquiz_note('generation', $done['generation']);
+    }, $meta);
+}
+
+/**
+ * What CATquiz holds for the attempts of an activity that the attempts do not hold any more - for the read-only
+ * inventory of the host (mod_adaptivequiz #27, lifecycle::inventory()). Nothing is repaired.
+ *
+ * @param int|null $instanceid one activity, or all
+ * @return array kind => ['class' => 'orphan', 'count' => n, 'ids' => up to 50 ids]
+ */
+function adaptivequizcatmodel_catquiz_lifecycle_inventory_callback(?int $instanceid): array {
+    return \adaptivequizcatmodel_catquiz\local\orphan_inventory::for_lifecycle($instanceid);
 }
 
 /**
