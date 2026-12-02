@@ -18,7 +18,10 @@ namespace adaptivequizcatmodel_catquiz;
 
 use adaptivequizcatmodel_catquiz\local\monitoring\request_simulator;
 use advanced_testcase;
+use completion_info;
 use local_catquiz\catscale;
+use local_catquiz\local\attempt\attempt_finalizer;
+use local_catquiz\local\result\attempt_result_validator;
 use local_catquiz\teststrategy\progress;
 
 defined('MOODLE_INTERNAL') || die();
@@ -26,6 +29,8 @@ defined('MOODLE_INTERNAL') || die();
 global $CFG;
 require_once($CFG->dirroot . '/mod/adaptivequiz/catmodel/catquiz/tests/fixtures/trace_scenario.php');
 require_once($CFG->dirroot . '/local/catquiz/lib.php');
+require_once($CFG->libdir . '/gradelib.php');
+require_once($CFG->libdir . '/completionlib.php');
 
 /**
  * Engine #174 AK9 / DoD7 (re-audit of 20.11.2026): the global scale is estimated with every answer - while the attempt
@@ -42,6 +47,12 @@ require_once($CFG->dirroot . '/local/catquiz/lib.php');
  * At the end the result row of the global scale is the last running state: the same ability, N and standard error -
  * never the null fallback of the result validator, which stays a diagnosis of a defect
  * (global_scale_invariant_test in the engine).
+ *
+ * Engine #174 DoD3 (re-audit of 01.12.2026, evening): the end of the same chain, root and primary scale apart - the
+ * global scale measured and in its own row, the primary scale of the strategy (a subscale for lowest skill gap and
+ * relevant subscales) measured, primary and in its own row; the CAT attempt closed, the progress kept, the host attempt
+ * complete, grade and completion following the result. Finalising again changes nothing: no row, no value, no grade,
+ * no step of the question usage.
  *
  * @package    adaptivequizcatmodel_catquiz
  * @copyright  2026 onwards Ralf Erlebach
@@ -144,6 +155,18 @@ final class global_scale_running_estimate_test extends advanced_testcase {
         }
         $descendants = array_map('intval', catscale::get_subscale_ids($rootid));
         $this->assertNotEmpty($descendants);
+        // Engine #174 DoD3: the subscales reported and the global scale not, as on the LTI site - then the strategy
+        // decides the primary scale, and the global scale is not in the projection (the form of the LTI attempts).
+        // Without any, nothing is reported and no scale is primary (reporting_disabled).
+        $test = $DB->get_record('local_catquiz_tests', [
+            'componentid' => $scenario->adaptivequiz->id, 'component' => 'mod_adaptivequiz',
+        ], '*', MUST_EXIST);
+        $json = json_decode($test->json);
+        foreach ($descendants as $scaleid) {
+            $json->{'catquiz_scalereportcheckbox_' . $scaleid} = 1;
+        }
+        $DB->set_field('local_catquiz_tests', 'json', json_encode($json), ['id' => $test->id]);
+        \cache_helper::purge_all();
         $this->setUser($scenario->userid);
 
         $shown = request_simulator::request($scenario->adaptivequiz, $scenario->context, $scenario->userid, null);
@@ -215,5 +238,121 @@ final class global_scale_running_estimate_test extends advanced_testcase {
         $this->assertLessThan(reset($states)['se'], (float) $row->standarderror);
         // The colour bar of the comparison is left out for the scale limits of the fixture (as in the replays).
         $this->resetDebugging();
+        $this->assert_root_and_primary_apart($scenario, $attempt, $catattemptid, $rootid, $descendants, $strategy);
+    }
+
+    /**
+     * Engine #174 DoD3: root and primary scale apart at the end of the real chain, the persistence, grade and
+     * completion, and the idempotency of the finalisation.
+     *
+     * @param trace_scenario $scenario
+     * @param \stdClass $attempt The host attempt, ended.
+     * @param int $catattemptid
+     * @param int $rootid
+     * @param int[] $descendants
+     * @param int $strategy
+     */
+    private function assert_root_and_primary_apart(
+        trace_scenario $scenario,
+        \stdClass $attempt,
+        int $catattemptid,
+        int $rootid,
+        array $descendants,
+        int $strategy
+    ): void {
+        global $DB;
+        $this->setAdminUser();
+        // The result, read again from the stored state: root and primary each with their own flags.
+        $result = attempt_result_validator::validate((int) $attempt->id);
+        $root = $result->get_scale_result($rootid);
+        $this->assertNotNull($root, 'The global scale is part of the result.');
+        $this->assertTrue($root->measuredincurrentattempt, 'The global scale is measured.');
+        $primaries = [];
+        foreach ($result->get_scale_results() as $scaleresult) {
+            if ($scaleresult->primary) {
+                $primaries[(int) $scaleresult->scaleid] = $scaleresult;
+            }
+        }
+        $this->assertNotEmpty($primaries, 'The strategy names a primary scale.');
+        $this->assertSame(isset($primaries[$rootid]), $root->primary, 'The global scale is primary only when named so.');
+        if (in_array($strategy, [LOCAL_CATQUIZ_STRATEGY_LOWESTSUB, LOCAL_CATQUIZ_STRATEGY_RELSUBS], true)) {
+            $this->assertNotEmpty(
+                array_intersect(array_keys($primaries), $descendants),
+                'A subscale is primary - the form of the LTI attempts.'
+            );
+        }
+        foreach ($primaries as $primaryid => $primary) {
+            $this->assertTrue($primary->measuredincurrentattempt, "The primary scale $primaryid is measured.");
+        }
+
+        // Persistence: one row per measured scale, root and primary among them, each from this attempt.
+        $rows = [];
+        foreach ($DB->get_records('local_catquiz_personparams', ['attemptid' => $catattemptid]) as $row) {
+            $this->assertArrayNotHasKey((int) $row->catscaleid, $rows, 'One row per scale.');
+            $rows[(int) $row->catscaleid] = $row;
+        }
+        foreach (array_unique([$rootid, ...array_keys($primaries)]) as $scaleid) {
+            $this->assertArrayHasKey($scaleid, $rows, "Scale $scaleid has its row.");
+            $this->assertSame('current', $rows[$scaleid]->resultsource, "Scale $scaleid: measured in this attempt.");
+            $this->assertNotNull($rows[$scaleid]->ability);
+        }
+        foreach ([$rootid => $root] + $primaries as $scaleid => $scaleresult) {
+            $this->assertSame((int) $scaleresult->valid, (int) $rows[$scaleid]->isvalid, "Scale $scaleid: the verdict kept.");
+            $this->assertSame((int) $scaleresult->primary, (int) $rows[$scaleid]->isprimary, "Scale $scaleid: primary kept.");
+        }
+        if (!isset($primaries[$rootid])) {
+            $this->assertSame(0, (int) $rows[$rootid]->isprimary, 'The global scale is not primary beside a subscale.');
+        }
+        $catattempt = $DB->get_record('local_catquiz_attempts', ['id' => $catattemptid], '*', MUST_EXIST);
+        $this->assertNotEmpty($catattempt->endtime, 'The CAT attempt is closed.');
+        $this->assertSame('complete', $attempt->attemptstate);
+
+        // Grade and completion follow the result of the attempt.
+        $course = get_course((int) $scenario->adaptivequiz->course);
+        $grades = grade_get_grades($course->id, 'mod', 'adaptivequiz', $scenario->adaptivequiz->id, $scenario->userid);
+        $grade = $grades->items[0]->grades[$scenario->userid]->grade ?? null;
+        $attempt = $DB->get_record('adaptivequiz_attempt', ['id' => $attempt->id], '*', MUST_EXIST);
+        if ((int) $attempt->resultvalid === 1) {
+            $this->assertNotNull($grade, 'A valid result is graded.');
+        }
+        $cm = get_fast_modinfo($course)->get_cm($scenario->adaptivequiz->cm->id);
+        $completion = (int) (new completion_info($course))->get_data($cm, false, $scenario->userid)->completionstate;
+
+        // Finalising again changes nothing - no row, no value, no grade, no completion, no step of the usage.
+        $before = $this->state($catattemptid, (int) $attempt->id, (int) $attempt->uniqueid);
+        $this->assertFalse(attempt_finalizer::finalize((int) $attempt->id, time() + 60, 'again'));
+        $this->assertSame($before, $this->state($catattemptid, (int) $attempt->id, (int) $attempt->uniqueid));
+        $grades = grade_get_grades($course->id, 'mod', 'adaptivequiz', $scenario->adaptivequiz->id, $scenario->userid);
+        $this->assertSame($grade, $grades->items[0]->grades[$scenario->userid]->grade ?? null, 'The grade.');
+        $this->assertSame(
+            $completion,
+            (int) (new completion_info($course))->get_data($cm, false, $scenario->userid)->completionstate
+        );
+    }
+
+    /**
+     * What the end of an attempt left in the database: CAT attempt, result rows, host attempt, steps of the usage.
+     *
+     * @param int $catattemptid
+     * @param int $attemptid
+     * @param int $usageid
+     * @return array
+     */
+    private function state(int $catattemptid, int $attemptid, int $usageid): array {
+        global $DB;
+        $steps = $DB->count_records_sql(
+            'SELECT COUNT(1) FROM {question_attempt_steps} s JOIN {question_attempts} qa ON qa.id = s.questionattemptid
+              WHERE qa.questionusageid = :usage',
+            ['usage' => $usageid]
+        );
+        return [
+            'catattempt' => (array) $DB->get_record('local_catquiz_attempts', ['id' => $catattemptid]),
+            'rows' => array_map(
+                fn($row) => (array) $row,
+                $DB->get_records('local_catquiz_personparams', ['attemptid' => $catattemptid], 'id')
+            ),
+            'attempt' => (array) $DB->get_record('adaptivequiz_attempt', ['id' => $attemptid]),
+            'steps' => $steps,
+        ];
     }
 }

@@ -138,17 +138,25 @@ final class catquiz_item_administration_slot_reuse_test extends advanced_testcas
         $adaptivequiz = new stdClass();
         $adaptivequiz->id = -1;
 
+        // The host has bound this usage to the attempt (adapter #13: otherwise a technical error before any selection).
+        question_engine::save_questions_usage_by_activity($quba);
+        $host = $this->createMock(attempt::class);
+        $host->method('get_attempt')->willReturn((object) ['id' => 1, 'uniqueid' => $quba->get_id(), 'questionsattempted' => 1]);
         $administration = new catquiz_item_administration(
             $quba,
             new question_answer_evaluation($quba),
             $adaptivequiz,
-            $this->createMock(attempt::class)
+            $host
         );
 
         // With a graded previous item the implementation must consult the CAT
         // engine. There is no test environment for instance -1, so that attempt
         // fails - which is precisely the evidence that the engine WAS consulted.
-        $this->expectException(\Throwable::class);
-        $administration->evaluate_ability_to_administer_next_item($slot);
+        try {
+            $administration->evaluate_ability_to_administer_next_item($slot);
+            $this->fail('The CAT engine was not consulted.');
+        } catch (\Throwable $e) {
+            $this->assertNotSame('hostbindingmissing', $e->errorcode ?? null, 'Refused before the CAT engine.');
+        }
     }
 }

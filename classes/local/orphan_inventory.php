@@ -144,6 +144,52 @@ final class orphan_inventory {
     }
 
     /**
+     * The orphans for the read-only inventory of the host (mod_adaptivequiz #27): what CATquiz holds for attempts of
+     * the activity that are gone. For one activity only the kinds that name it; for all, every kind.
+     *
+     * @param int|null $instanceid
+     * @return array kind => ['class' => 'orphan', 'count' => n, 'ids' => up to 50 ids]
+     */
+    public static function for_lifecycle(?int $instanceid): array {
+        global $DB;
+        [$compsql, $compparams] = $DB->get_in_or_equal(attempt_cleanup::COMPONENTS, SQL_PARAMS_NAMED, 'comp');
+        $scope = $instanceid ? ' AND c.instanceid = :instance' : '';
+        $params = $compparams + ($instanceid ? ['instance' => $instanceid] : []);
+        $kinds = [
+            'cat_attempt_without_host' => ['local_catquiz_attempts', "SELECT c.id FROM {local_catquiz_attempts} c
+                WHERE c.component $compsql AND c.attemptid IS NOT NULL{$scope}
+                  AND NOT EXISTS (SELECT 1 FROM {adaptivequiz_attempt} h WHERE h.id = c.attemptid) ORDER BY c.id"],
+            'progress_without_host' => ['local_catquiz_progress', "SELECT p.id FROM {local_catquiz_progress} p
+                JOIN {local_catquiz_attempts} c ON c.id = p.attemptid
+                WHERE c.component $compsql AND c.attemptid IS NOT NULL{$scope}
+                  AND NOT EXISTS (SELECT 1 FROM {adaptivequiz_attempt} h WHERE h.id = c.attemptid) ORDER BY p.id"],
+        ];
+        if (!$instanceid) {
+            $kinds['progress_without_cat_attempt'] = ['local_catquiz_progress', "SELECT p.id FROM {local_catquiz_progress} p
+                WHERE NOT EXISTS (SELECT 1 FROM {local_catquiz_attempts} a WHERE a.id = p.attemptid)
+                  AND NOT EXISTS (SELECT 1 FROM {adaptivequiz_attempt} h WHERE h.id = p.attemptid) ORDER BY p.id"];
+            $kinds['params_without_host'] = ['adaptivequiz_cat_params', "SELECT cp.id FROM {adaptivequiz_cat_params} cp
+                WHERE NOT EXISTS (SELECT 1 FROM {adaptivequiz_attempt} h WHERE h.id = cp.attempt) ORDER BY cp.id"];
+            $kinds['personparams_without_cat_attempt'] = ['local_catquiz_personparams', "SELECT pp.id
+                FROM {local_catquiz_personparams} pp
+                WHERE pp.attemptid IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM {local_catquiz_attempts} a WHERE a.id = pp.attemptid) ORDER BY pp.id"];
+        }
+        $manager = $DB->get_manager();
+        $result = [];
+        foreach ($kinds as $kind => [$table, $sql]) {
+            if (!$manager->table_exists($table)) {
+                continue;
+            }
+            // Only the parameters this query names: the database layer refuses others.
+            $used = array_filter($params, fn($key) => strpos($sql, ':' . $key) !== false, ARRAY_FILTER_USE_KEY);
+            $ids = array_map('intval', $DB->get_fieldset_sql($sql, $used));
+            $result[$kind] = ['class' => 'orphan', 'count' => count($ids), 'ids' => array_slice($ids, 0, 50)];
+        }
+        return $result;
+    }
+
+    /**
      * The rows of each table the inventory looks at, to show that it changed nothing.
      *
      * @return int[] table => rows

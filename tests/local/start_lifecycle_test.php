@@ -1,0 +1,248 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+namespace adaptivequizcatmodel_catquiz\local;
+
+use adaptivequizcatmodel_catquiz\local\catmodel\itemadministration\catquiz_item_administration;
+use advanced_testcase;
+use context_module;
+use local_catquiz\catscale;
+use local_catquiz\local\attempt_cache;
+use local_catquiz\local\question\question_answer_evaluation;
+use mod_adaptivequiz\local\attempt;
+use mod_adaptivequiz\local\attempt\attempt_state;
+use mod_adaptivequiz\local\attempt\lifecycle;
+use question_engine;
+use stdClass;
+
+/**
+ * The adapter's part of the attempt lifecycle of the host (adapter #13, mod_adaptivequiz #27): a rolled-back start
+ * takes back exactly what it set outside the database, a missing host binding is a technical error, the CAT rows
+ * of gone attempts reach the host's inventory.
+ *
+ * @package    adaptivequizcatmodel_catquiz
+ * @copyright  2026 onwards Ralf Erlebach
+ * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ * @covers     \adaptivequizcatmodel_catquiz\local\start_compensation
+ */
+final class start_lifecycle_test extends advanced_testcase {
+    /**
+     * A fresh session cache, no records of earlier starts.
+     */
+    protected function setUp(): void {
+        global $CFG;
+        parent::setUp();
+        $this->resetAfterTest();
+        require_once($CFG->dirroot . '/mod/adaptivequiz/catmodel/catquiz/lib.php');
+        attempt_cache::cache()->purge();
+        start_compensation::reset();
+        $this->setUser($this->getDataGenerator()->create_user());
+    }
+
+    /**
+     * The start time of an attempt as the session cache holds it under the attempt's own key.
+     *
+     * @param int $attemptid
+     * @return mixed false when none
+     */
+    private function starttime(int $attemptid) {
+        return attempt_cache::cache()->get(attempt_cache::key('starttime', $attemptid));
+    }
+
+    /**
+     * Each compensation takes back only what is still the start's own; a second call changes nothing.
+     */
+    public function test_an_abort_takes_back_exactly_its_own_start(): void {
+        $before = catscale::user_question_stats_generation();
+        start_compensation::prepare(5);
+        $this->assertNotFalse($this->starttime(5));
+        $this->assertSame($before + 1, catscale::user_question_stats_generation());
+
+        $this->assertSame(['known' => true, 'starttime' => true, 'generation' => true], start_compensation::abort(5));
+        $this->assertFalse($this->starttime(5));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+        // Idempotent: nothing recorded any more, nothing changed.
+        $this->assertSame(['known' => false, 'starttime' => false, 'generation' => null], start_compensation::abort(5));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+
+        // A later renewal and a start time written again belong to others: both stay.
+        start_compensation::prepare(6);
+        catscale::renew_user_question_stats(1);
+        $renewed = catscale::user_question_stats_generation();
+        attempt_cache::set('starttime', 6, 1234);
+        start_compensation::prepare(7);
+        $this->assertSame(['known' => true, 'starttime' => false, 'generation' => false], start_compensation::abort(6));
+        $this->assertSame(1234, $this->starttime(6));
+        $this->assertSame($renewed + 1, catscale::user_question_stats_generation());
+        // The start time of another attempt is not touched.
+        $this->assertNotFalse($this->starttime(7));
+
+        // A start that renewed nothing (an engine without the renewal) takes back no renewal of anyone else.
+        catscale::renew_user_question_stats(1);
+        $earlier = catscale::user_question_stats_generation();
+        start_compensation::prepare(8, fn(int $id) => attempt_cache::set('starttime', $id, 99));
+        $this->assertSame(['known' => true, 'starttime' => true, 'generation' => null], start_compensation::abort(8));
+        $this->assertSame($earlier, catscale::user_question_stats_generation(), 'A renewal of another was taken back.');
+    }
+
+    /**
+     * The host rolls back a start whose next step fails; the real callbacks of this sub-plugin leave neither the
+     * params row nor the start time, and the generation of the statistics is as before.
+     */
+    public function test_a_start_rolled_back_by_the_host_leaves_nothing_of_the_adapter(): void {
+        global $DB;
+        // The host's transaction is the outermost one, as in a request.
+        $this->preventResetByRollback();
+        $course = $this->getDataGenerator()->create_course();
+        $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
+            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+        $before = catscale::user_question_stats_generation();
+        $row = (object) ['instance' => $adaptivequiz->id, 'userid' => 2, 'attemptstate' => attempt_state::IN_PROGRESS,
+            'attemptstopcriteria' => '', 'questionsattempted' => 0, 'difficultysum' => 0, 'standarderror' => 999,
+            'measure' => 0, 'timecreated' => time(), 'timemodified' => time()];
+        $aborted = null;
+        try {
+            lifecycle::initialize(
+                $row,
+                function (stdClass $inserted) use ($adaptivequiz): void {
+                    $host = $this->createMock(attempt::class);
+                    $host->method('get_attempt')->willReturn($inserted);
+                    adaptivequizcatmodel_catquiz_post_create_attempt_callback($adaptivequiz, $host);
+                    $params = $GLOBALS['DB']->record_exists('adaptivequiz_cat_params', ['attempt' => $inserted->id]);
+                    $this->assertTrue($params, 'The start wrote its params row.');
+                    throw new \RuntimeException('the next step of the start fails');
+                },
+                function (stdClass $inserted) use ($adaptivequiz, &$aborted): void {
+                    $aborted = (int) $inserted->id;
+                    adaptivequizcatmodel_catquiz_post_abort_attempt_callback($adaptivequiz, $inserted);
+                }
+            );
+            $this->fail('The fault was swallowed.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('the next step of the start fails', $e->getMessage());
+        }
+        $this->assertGreaterThan(0, $aborted);
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $aborted]));
+        $this->assertFalse($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $aborted]));
+        $this->assertFalse($this->starttime($aborted));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+        // Called again (a host that retries its callback), nothing changes.
+        adaptivequizcatmodel_catquiz_post_abort_attempt_callback($adaptivequiz, (object) ['id' => $aborted]);
+        $this->assertSame($before, catscale::user_question_stats_generation());
+    }
+
+    /**
+     * A saved usage of an activity.
+     *
+     * @param stdClass $adaptivequiz
+     * @return \question_usage_by_activity
+     */
+    private function usage(stdClass $adaptivequiz): \question_usage_by_activity {
+        $quba = question_engine::make_questions_usage_by_activity(
+            'mod_adaptivequiz',
+            context_module::instance($adaptivequiz->cmid)
+        );
+        $quba->set_preferred_behaviour('deferredfeedback');
+        return $quba;
+    }
+
+    /**
+     * Without the binding the host must hold, CATquiz is not asked and the test does not stop: a technical error with
+     * ids only.
+     */
+    public function test_a_missing_host_binding_is_a_technical_error(): void {
+        $course = $this->getDataGenerator()->create_course();
+        $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
+            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+        $unsaved = $this->usage($adaptivequiz);
+        $saved = $this->usage($adaptivequiz);
+        question_engine::save_questions_usage_by_activity($saved);
+        $other = $this->usage($adaptivequiz);
+        question_engine::save_questions_usage_by_activity($other);
+        $savedid = (int) $saved->get_id();
+
+        $refused = [
+            'no attempt' => [null, $unsaved, null, 'adapter:binding:attempt:0:0'],
+            'after an answer, unbound' => [(object) ['id' => 9, 'uniqueid' => 0], $saved, 1, "adapter:binding:usage:9:{$savedid}"],
+            'after an answer, another usage' => [(object) ['id' => 9, 'uniqueid' => $other->get_id()], $saved, 1,
+                "adapter:binding:usage:9:{$savedid}"],
+            'after an answer, unsaved' => [(object) ['id' => 9, 'uniqueid' => $savedid], $unsaved, 1, 'adapter:binding:usage:9:0'],
+            'first question, another usage' => [(object) ['id' => 9, 'uniqueid' => $other->get_id()], $saved, null,
+                "adapter:binding:usage:9:{$savedid}"],
+        ];
+        foreach ($refused as $case => [$record, $quba, $slot, $debuginfo]) {
+            try {
+                catquiz_item_administration::require_host_binding($record, $quba, $slot);
+                $this->fail("Accepted: {$case}.");
+            } catch (\moodle_exception $e) {
+                $this->assertSame('hostbindingmissing', $e->errorcode, $case);
+                $this->assertSame($debuginfo, $e->debuginfo, $case);
+            }
+        }
+        // Accepted: before the first question without a usage yet, or with this one; after an answer with this one.
+        catquiz_item_administration::require_host_binding((object) ['id' => 9, 'uniqueid' => 0], $unsaved, null);
+        catquiz_item_administration::require_host_binding((object) ['id' => 9, 'uniqueid' => $savedid], $saved, null);
+        catquiz_item_administration::require_host_binding((object) ['id' => 9, 'uniqueid' => $savedid], $saved, 1);
+
+        // Through the item administration: the error, not an evaluation that stops the test.
+        $host = $this->createMock(attempt::class);
+        $host->method('get_attempt')->willReturn((object) ['id' => 9, 'uniqueid' => $other->get_id(), 'questionsattempted' => 0]);
+        $administration = new catquiz_item_administration($saved, new question_answer_evaluation($saved), $adaptivequiz, $host);
+        $this->expectException(\moodle_exception::class);
+        $this->expectExceptionMessage(get_string('hostbindingmissing', 'adaptivequizcatmodel_catquiz'));
+        $administration->evaluate_ability_to_administer_next_item(null);
+    }
+
+    /**
+     * The CAT rows of attempts that are gone reach the host's inventory, per activity or all, and are counted there as
+     * problems; nothing is written.
+     */
+    public function test_the_cat_rows_of_gone_attempts_reach_the_host_inventory(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course();
+        $mine = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
+            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+        $elsewhere = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
+            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+        $cat = fn(int $hostid, int $instanceid): int => (int) $DB->insert_record('local_catquiz_attempts', (object) [
+            'userid' => 2, 'component' => 'mod_adaptivequiz', 'attemptid' => $hostid, 'instanceid' => $instanceid,
+            'timecreated' => time(), 'timemodified' => time()]);
+        $gone = $cat(990001, (int) $mine->id);
+        $cat(990002, (int) $elsewhere->id);
+        $DB->insert_record('local_catquiz_progress', (object) ['attemptid' => $gone, 'userid' => 2,
+            'component' => 'mod_adaptivequiz', 'json' => '{}', 'timemodified' => time()]);
+        $DB->insert_record('adaptivequiz_cat_params', (object) ['attempt' => 990003, 'difficultysum' => 0,
+            'standarderror' => 999, 'measure' => 0]);
+
+        $writes = $DB->perf_get_writes();
+        $scoped = orphan_inventory::for_lifecycle((int) $mine->id);
+        $all = orphan_inventory::for_lifecycle(null);
+        $this->assertSame($writes, $DB->perf_get_writes(), 'The inventory writes nothing.');
+
+        $this->assertSame([$gone], $scoped['cat_attempt_without_host']['ids']);
+        $this->assertSame(1, $scoped['progress_without_host']['count']);
+        $this->assertArrayNotHasKey('params_without_host', $scoped, 'Params name no activity.');
+        $this->assertSame(2, $all['cat_attempt_without_host']['count']);
+        $this->assertSame(1, $all['params_without_host']['count']);
+        foreach ($all as $entry) {
+            $this->assertSame('orphan', $entry['class']);
+        }
+
+        $inventory = lifecycle::inventory((int) $mine->id);
+        $this->assertSame($scoped, $inventory['catmodel']['adaptivequizcatmodel_catquiz']);
+        $this->assertSame(2, lifecycle::problems($inventory));
+    }
+}
