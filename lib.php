@@ -36,25 +36,27 @@ use mod_adaptivequiz\local\attempt;
  * @param attempt $attempt
  */
 function adaptivequizcatmodel_catquiz_post_create_attempt_callback(stdClass $adaptivequiz, attempt $attempt): void {
-    $attemptid = (int) $attempt->get_attempt()->id;
+    $row = $attempt->get_attempt();
+    $attemptid = (int) $row->id;
     // The request that creates the attempt belongs to it (adapter #6): its trace is written even when the first
     // item is never selected.
     adaptivequizcatmodel_catquiz_trace_attempt($attemptid, 0);
     $meta = ['attemptid' => $attemptid];
     // The share of this sub-plugin in the timeline of CATquiz, where it has one (adapter #6).
-    adaptivequizcatmodel_catquiz_span('adapter:post_create_attempt', function () use ($attemptid, $meta) {
+    adaptivequizcatmodel_catquiz_span('adapter:post_create_attempt', function () use ($attemptid, $meta, $row) {
         adaptivequizcatmodel_catquiz_span(
             'adapter:create_new_for_attempt',
             fn() => cat_model_params::create_new_for_attempt($attemptid),
             $meta
         );
+        \adaptivequizcatmodel_catquiz\local\start_compensation::step('params');
         // The attempt goes along (local_catquiz #146): only its own state is set up, the other attempts of
         // the session keep theirs. An older CATquiz takes no argument and ignores it.
         adaptivequizcatmodel_catquiz_span(
             'adapter:prepare_attempt_caches',
             // What the start sets in the session cache is recorded, so a start the host rolls back takes back exactly
             // that (adapter #13, post_abort_attempt_callback).
-            fn() => \adaptivequizcatmodel_catquiz\local\start_compensation::prepare($attemptid),
+            fn() => \adaptivequizcatmodel_catquiz\local\start_compensation::prepare($attemptid, null, $row),
             $meta
         );
     }, $meta);
@@ -79,8 +81,8 @@ function adaptivequizcatmodel_catquiz_post_abort_attempt_callback(stdClass $adap
         return;
     }
     $meta = ['attemptid' => $attemptid];
-    adaptivequizcatmodel_catquiz_span('adapter:post_abort_attempt', function () use ($attemptid): void {
-        $done = \adaptivequizcatmodel_catquiz\local\start_compensation::abort($attemptid);
+    adaptivequizcatmodel_catquiz_span('adapter:post_abort_attempt', function () use ($attemptid, $attemptrow): void {
+        $done = \adaptivequizcatmodel_catquiz\local\start_compensation::abort($attemptid, $attemptrow);
         // Flags only, no values: whether the start was known and what was taken back.
         adaptivequizcatmodel_catquiz_note('known', (bool) $done['known']);
         adaptivequizcatmodel_catquiz_note('starttime', (bool) $done['starttime']);

@@ -63,6 +63,77 @@ final class start_lifecycle_test extends advanced_testcase {
     }
 
     /**
+     * A setup that fails after a write is recorded all the same, and only what the start itself changed counts as its
+     * own (adapter #13, re-audit 02.12.2026). RED before: prepare() recorded the start only after the setup returned -
+     * a failure after the start time and the renewal were written left both behind; and a start time the setup did
+     * not write was taken back as the start's.
+     */
+    public function test_a_failed_setup_is_taken_back_and_nothing_of_others(): void {
+        $before = catscale::user_question_stats_generation();
+        try {
+            start_compensation::prepare(21, function (int $id): void {
+                attempt_cache::set('starttime', $id, 4321);
+                catscale::renew_user_question_stats(1);
+                throw new \RuntimeException('the setup failed after its writes');
+            });
+            $this->fail('The failure of the setup was swallowed.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('the setup failed after its writes', $e->getMessage());
+        }
+        $this->assertSame(['known' => true, 'starttime' => true, 'generation' => true], start_compensation::abort(21));
+        $this->assertFalse($this->starttime(21));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+
+        // A failure before any write: recorded, nothing of it to take back.
+        try {
+            start_compensation::prepare(22, fn() => throw new \RuntimeException('before any write'));
+        } catch (\RuntimeException $e) {
+            $this->assertSame('before any write', $e->getMessage());
+        }
+        $this->assertSame(
+            ['known' => true, 'starttime' => false, 'generation' => null],
+            start_compensation::abort(22)
+        );
+
+        // A start time there before the start, not written by it, stays.
+        attempt_cache::set('starttime', 23, 555);
+        start_compensation::prepare(23, fn() => null);
+        $this->assertSame(
+            ['known' => true, 'starttime' => false, 'generation' => null],
+            start_compensation::abort(23)
+        );
+        $this->assertSame(555, $this->starttime(23));
+    }
+
+    /**
+     * The start is identified by its activity and person, not only by the id of its row (adapter #13, re-audit
+     * 02.12.2026): an abort for a row of another activity or person with the same id takes nothing back and leaves the
+     * record of the start; the abort of the start itself takes back what it set, once.
+     */
+    public function test_an_abort_takes_back_only_the_start_of_its_activity_and_person(): void {
+        $row = (object) ['id' => 31, 'instance' => 4, 'userid' => 7];
+        start_compensation::prepare(31, null, $row);
+        $this->assertNotFalse($this->starttime(31));
+
+        $other = (object) ['id' => 31, 'instance' => 4, 'userid' => 8];
+        $this->assertSame(
+            ['known' => false, 'starttime' => false, 'generation' => null],
+            start_compensation::abort(31, $other)
+        );
+        $this->assertNotFalse($this->starttime(31), 'The start time of another start was taken back.');
+
+        $this->assertSame(
+            ['known' => true, 'starttime' => true, 'generation' => true],
+            start_compensation::abort(31, $row)
+        );
+        $this->assertFalse($this->starttime(31));
+        $this->assertSame(
+            ['known' => false, 'starttime' => false, 'generation' => null],
+            start_compensation::abort(31, $row)
+        );
+    }
+
+    /**
      * Each compensation takes back only what is still the start's own; a second call changes nothing.
      */
     public function test_an_abort_takes_back_exactly_its_own_start(): void {
@@ -142,6 +213,180 @@ final class start_lifecycle_test extends advanced_testcase {
         // Called again (a host that retries its callback), nothing changes.
         adaptivequizcatmodel_catquiz_post_abort_attempt_callback($adaptivequiz, (object) ['id' => $aborted]);
         $this->assertSame($before, catscale::user_question_stats_generation());
+    }
+
+    /**
+     * An activity and the row of an attempt the host would insert for it.
+     *
+     * @return array [activity, row]
+     */
+    private function start_row(): array {
+        $course = $this->getDataGenerator()->create_course();
+        $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
+            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+        $row = (object) ['instance' => $adaptivequiz->id, 'userid' => 2, 'attemptstate' => attempt_state::IN_PROGRESS,
+            'attemptstopcriteria' => '', 'questionsattempted' => 0, 'difficultysum' => 0, 'standarderror' => 999,
+            'measure' => 0, 'timecreated' => time(), 'timemodified' => time()];
+        return [$adaptivequiz, $row];
+    }
+
+    /**
+     * A start through the host's lifecycle and the real callbacks of this sub-plugin.
+     *
+     * @param stdClass $adaptivequiz
+     * @param stdClass $row
+     * @param int|null $aborted set to the id of the attempt the host aborted
+     * @return int the id of the attempt
+     */
+    private function start(stdClass $adaptivequiz, stdClass $row, ?int &$aborted = null): int {
+        lifecycle::initialize(
+            $row,
+            function (stdClass $inserted) use ($adaptivequiz): void {
+                $host = $this->createMock(attempt::class);
+                $host->method('get_attempt')->willReturn($inserted);
+                adaptivequizcatmodel_catquiz_post_create_attempt_callback($adaptivequiz, $host);
+            },
+            function (stdClass $inserted) use ($adaptivequiz, &$aborted): void {
+                $aborted = (int) $inserted->id;
+                adaptivequizcatmodel_catquiz_post_abort_attempt_callback($adaptivequiz, $inserted);
+            }
+        );
+        return (int) $row->id;
+    }
+
+    /**
+     * The steps of a start a failure can hit, in their order (adapter #13, re-audit 02.12.2026).
+     *
+     * @return array name => [where: host or adapter, step, written when it fails: CAT params row, start time, renewal]
+     */
+    public static function faults(): array {
+        return [
+            'host, after its insert, before the adapter' => ['host', 'init:callback', [false, false, 0]],
+            'adapter, after the CAT insert' => ['adapter', 'params', [true, false, 0]],
+            'adapter, before the cache writes' => ['adapter', 'caches:before', [true, false, 0]],
+            'adapter, after the cache writes' => ['adapter', 'caches:after', [true, true, 1]],
+            'host, at its commit' => ['host', 'init:commit', [true, true, 1]],
+        ];
+    }
+
+    /**
+     * A failure at any step of the start: the host rolls back, the adapter takes back what was written up to the
+     * failure - and only that -, a second abort changes nothing. RED before the re-audit of 02.12.2026 for the steps
+     * inside the setup of the caches: the start was recorded only after the setup returned.
+     *
+     * @param string $where
+     * @param string $step
+     * @param array $written
+     * @dataProvider faults
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('faults')]
+    public function test_a_failure_at_any_step_of_the_start_leaves_nothing(string $where, string $step, array $written): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $before = catscale::user_question_stats_generation();
+        $seen = null;
+        $fault = function (string $at) use ($step, $before, &$seen): void {
+            global $DB;
+            if ($at !== $step) {
+                return;
+            }
+            $id = (int) $DB->get_field_sql('SELECT MAX(id) FROM {adaptivequiz_attempt}');
+            $seen = [
+                $DB->record_exists('adaptivequiz_cat_params', ['attempt' => $id]),
+                $this->starttime($id) !== false,
+                catscale::user_question_stats_generation() - $before,
+            ];
+            throw new \RuntimeException("fails at $at");
+        };
+        $where === 'host' ? lifecycle::simulate_fault($fault) : start_compensation::simulate_fault($fault);
+        $aborted = null;
+        try {
+            $this->start($adaptivequiz, $row, $aborted);
+            $this->fail('The failure was swallowed.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame("fails at $step", $e->getMessage());
+        } finally {
+            lifecycle::simulate_fault(null);
+            start_compensation::simulate_fault(null);
+        }
+        $this->assertSame($written, $seen, 'What was written when the failure came.');
+        $this->assertGreaterThan(0, $aborted);
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $aborted]));
+        $this->assertFalse($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $aborted]));
+        $this->assertFalse($this->starttime($aborted), 'The start time is taken back.');
+        $this->assertSame($before, catscale::user_question_stats_generation(), 'The renewal is taken back.');
+        // Idempotent: a second abort, and the end of the request, change nothing.
+        $this->assertSame(['known' => false, 'starttime' => false, 'generation' => null], start_compensation::abort($aborted));
+        $this->assertSame([], start_compensation::settle());
+        $this->assertSame($before, catscale::user_question_stats_generation());
+    }
+
+    /**
+     * A start inside a transaction of its caller (adapter #13, re-audit 02.12.2026, nested rollback).
+     *
+     * Failing inside, the host aborts at once: taken back before the caller rolls back. Succeeding inside and rolled
+     * back by the caller, no abort comes - the end of the request (settle) takes it back. RED before: nothing did.
+     * A start that stays is forgotten there, its start time kept.
+     */
+    public function test_a_start_rolled_back_by_its_caller_is_taken_back(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $before = catscale::user_question_stats_generation();
+
+        // Fails inside the caller's transaction.
+        $outer = $DB->start_delegated_transaction();
+        $aborted = null;
+        lifecycle::simulate_fault(function (string $at): void {
+            if ($at === 'init:commit') {
+                throw new \RuntimeException('fails inside');
+            }
+        });
+        try {
+            $this->start($adaptivequiz, clone $row, $aborted);
+            $this->fail('The failure was swallowed.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('fails inside', $e->getMessage());
+        } finally {
+            lifecycle::simulate_fault(null);
+        }
+        $this->assertFalse($this->starttime($aborted), 'Taken back at once.');
+        $this->assertSame($before, catscale::user_question_stats_generation());
+        try {
+            $outer->rollback(new \RuntimeException('the caller rolls back'));
+        } catch (\RuntimeException $e) {
+            $this->assertSame('the caller rolls back', $e->getMessage());
+        }
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $aborted]));
+
+        // Succeeds inside, the caller rolls back: no abort.
+        $outer = $DB->start_delegated_transaction();
+        $aborted = null;
+        $id = $this->start($adaptivequiz, clone $row, $aborted);
+        $this->assertNull($aborted);
+        $this->assertNotFalse($this->starttime($id));
+        $this->assertSame([], start_compensation::settle(), 'Nothing is decided while the transaction is open.');
+        try {
+            $outer->rollback(new \RuntimeException('the caller rolls back'));
+        } catch (\RuntimeException $e) {
+            $this->assertSame('the caller rolls back', $e->getMessage());
+        }
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $id]));
+        $this->assertNotFalse($this->starttime($id), 'Left behind until the end of the request.');
+        $this->assertSame(
+            [$id => ['known' => true, 'starttime' => true, 'generation' => true]],
+            start_compensation::settle()
+        );
+        $this->assertFalse($this->starttime($id));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+        $this->assertSame([], start_compensation::settle(), 'Once.');
+
+        // A start that stays: forgotten, its start time kept.
+        $kept = $this->start($adaptivequiz, clone $row);
+        $this->assertSame([], start_compensation::settle());
+        $this->assertNotFalse($this->starttime($kept));
+        $this->assertSame(['known' => false, 'starttime' => false, 'generation' => null], start_compensation::abort($kept));
     }
 
     /**

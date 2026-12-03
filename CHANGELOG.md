@@ -1,5 +1,20 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120301 (03.12.2026; Re-Audit vom 02.12.2026)
+
+- **#13 Startkompensation:** `start_compensation::prepare()` erfasst den Start auch, wenn das Setup nach einem
+  Schreibvorgang scheitert; als eigen gilt nur, was der Start geändert hat. Der Start ist über Aktivität und Person
+  identifiziert: Ein Abbruch für eine Zeile einer anderen Aktivität oder Person mit derselben ID nimmt nichts zurück.
+- **#13 Start im Rollback des Aufrufers:** Läuft der Start in einer Transaktion des Aufrufers und rollt dieser
+  zurück, kommt kein Abbruch-Callback. `start_compensation::settle()` sieht am Ende des Requests nach: Fehlt die Zeile
+  des Versuchs (gleiche ID, Aktivität und Person), wird zurückgenommen wie bei `abort()`. Steht die Zeile, wird der
+  Datensatz vergessen. Ist noch eine Transaktion offen, wird nichts entschieden.
+- **#13 Fehler an jedem Startschritt:** Ein Test-Fehlerpunkt (`start_compensation::simulate_fault`) liegt nach dem
+  CAT-Insert sowie vor und nach den Cache-Writes. `start_lifecycle_test` prüft einen Fehler an jedem Schritt der echten
+  Kette (Host-Insert, CAT-Insert, Cache, Host-Commit) und den verschachtelten Rollback.
+- **Tests:** `lifecycle_race_test` nimmt den neuen Ausgang des Hosts (#27) auf: Löschen während des Starts ist `busy`,
+  der Start läuft ganz weiter, die erneute Löschung lässt nichts zurück.
+
 ## Interne Version 2026120201
 
 Adapter #13 (Lebenszyklus mit mod_adaptivequiz #27). Setzt mod_adaptivequiz 2026120201 voraus; geprüft mit local_catquiz

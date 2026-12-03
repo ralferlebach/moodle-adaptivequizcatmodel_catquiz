@@ -24,7 +24,7 @@
 
 defined('MOODLE_INTERNAL') || die();
 
-$plugin->version = 2026120201;
+$plugin->version = 2026120301;
 $plugin->release = '1.3.0';
 $plugin->maturity = MATURITY_ALPHA;
 $plugin->requires = 2025100600;
@@ -39,5 +39,5 @@ $plugin->dependencies = [
     // 2026111703 the switch of the request timing (mod_adaptivequiz #17), which trace_test checks.
     // 2026120201 the lifecycle of mod_adaptivequiz #27 (post_abort_attempt_callback, lifecycle_inventory_callback, the
     // host binding the item administration checks).
-    'mod_adaptivequiz' => 2026120201,
+    'mod_adaptivequiz' => 2026120301,
 ];

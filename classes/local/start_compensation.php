@@ -38,40 +38,123 @@ use local_catquiz\local\attempt_cache;
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class start_compensation {
-    /** @var array<int, array> attempt id => what its start set: starttime, generation (null: not known) */
+    /** @var array<int, array> attempt id => what its start set: starttime, generation (null: not known), identity */
     private static array $started = [];
+
+    /** @var bool Whether settle() runs at the end of this request. */
+    private static bool $settling = false;
+
+    /** @var \Closure|null A fault of a test at a step of the start ('params', 'caches:before', 'caches:after'). */
+    private static ?\Closure $fault = null;
+
+    /**
+     * Lets a test fail the start at one of its steps (adapter #13, re-audit 02.12.2026).
+     *
+     * @param \Closure|null $fault gets the step name; null switches it off
+     */
+    public static function simulate_fault(?\Closure $fault): void {
+        self::$fault = $fault;
+    }
+
+    /**
+     * A step of the start; a test can fail it.
+     *
+     * @param string $step
+     */
+    public static function step(string $step): void {
+        if (self::$fault !== null) {
+            (self::$fault)($step);
+        }
+    }
 
     /**
      * Sets up the caches of an attempt start, as CATquiz does, and records what it set.
      *
+     * The record is written also when the setup fails after a write (re-audit 02.12.2026): a start the host rolls back
+     * then takes back what was set up to the failure. A value counts as the start's only when the start changed it.
+     *
      * @param int $attemptid adaptivequiz_attempt.id
      * @param callable|null $setup what sets the caches up; null: catquiz_handler::prepare_attempt_caches() (a test can
      *      give one that renews nothing, as an older local_catquiz)
+     * @param \stdClass|null $row the host's attempt row: its activity and person identify the start beyond its id
      */
-    public static function prepare(int $attemptid, ?callable $setup = null): void {
+    public static function prepare(int $attemptid, ?callable $setup = null, ?\stdClass $row = null): void {
         $readable = method_exists(catscale::class, 'user_question_stats_generation');
         $before = $readable ? catscale::user_question_stats_generation() : null;
-        ($setup ?? [catquiz_handler::class, 'prepare_attempt_caches'])($attemptid);
-        $after = $readable ? catscale::user_question_stats_generation() : null;
-        self::$started[$attemptid] = [
-            'starttime' => attempt_cache::cache()->get(attempt_cache::key('starttime', $attemptid)),
-            // Only a renewal by this start, one step up, is taken back later.
-            'generation' => ($before !== null && $after === $before + 1) ? $after : null,
-        ];
+        $cache = attempt_cache::cache();
+        $key = attempt_cache::key('starttime', $attemptid);
+        $startbefore = $cache->get($key);
+        try {
+            self::step('caches:before');
+            ($setup ?? [catquiz_handler::class, 'prepare_attempt_caches'])($attemptid);
+            self::step('caches:after');
+        } finally {
+            $after = $readable ? catscale::user_question_stats_generation() : null;
+            $startafter = $cache->get($key);
+            self::$started[$attemptid] = [
+                // Only a start time this start wrote is taken back later.
+                'starttime' => ($startafter !== false && $startafter !== $startbefore) ? $startafter : false,
+                // Only a renewal by this start, one step up, is taken back later.
+                'generation' => ($before !== null && $after === $before + 1) ? $after : null,
+                'identity' => self::identity($row),
+            ];
+            // A transaction around the host's may still roll the start back after the host committed its own part;
+            // then no abort callback comes. At the end of the request settle() looks (re-audit 02.12.2026).
+            if (!self::$settling && !(defined('PHPUNIT_TEST') && PHPUNIT_TEST)) {
+                self::$settling = true;
+                \core_shutdown_manager::register_function([self::class, 'settle']);
+            }
+        }
+    }
+
+    /**
+     * At the end of the request: a recorded start whose attempt row is not there - rolled back by a transaction around
+     * the host's, which calls no abort - is taken back as abort() does; a start whose row is there is forgotten.
+     *
+     * While a transaction is still open nothing is decided (its outcome is not known here) and nothing changed.
+     *
+     * @return array attempt id => what abort() took back, for the starts taken back
+     */
+    public static function settle(): array {
+        global $DB;
+        $settled = [];
+        if (!self::$started || $DB->is_transaction_started()) {
+            return $settled;
+        }
+        foreach (self::$started as $attemptid => $set) {
+            $conditions = ['id' => $attemptid];
+            if ($set['identity'] !== null) {
+                [$instance, $userid] = explode(':', $set['identity']);
+                $conditions += ['instance' => (int) $instance, 'userid' => (int) $userid];
+            }
+            if ($DB->record_exists('adaptivequiz_attempt', $conditions)) {
+                unset(self::$started[$attemptid]);
+                continue;
+            }
+            $settled[$attemptid] = self::abort($attemptid);
+        }
+        return $settled;
     }
 
     /**
      * Takes back what the start of a rolled-back attempt set, where it is still the start's (idempotent).
      *
      * @param int $attemptid adaptivequiz_attempt.id
+     * @param \stdClass|null $row the host's attempt row as it was inserted; a row of another activity or person than
+     *      the start recorded is not this start - nothing is taken back
      * @return array flags for the diagnosis: known (a start of this request), starttime, generation (true: taken back,
      *      false: changed meanwhile or nothing to take back, null: not known with this local_catquiz)
      */
-    public static function abort(int $attemptid): array {
+    public static function abort(int $attemptid, ?\stdClass $row = null): array {
         if (!array_key_exists($attemptid, self::$started)) {
             return ['known' => false, 'starttime' => false, 'generation' => null];
         }
         $set = self::$started[$attemptid];
+        $identity = self::identity($row);
+        if ($set['identity'] !== null && $identity !== null && $identity !== $set['identity']) {
+            // The same id, another start (an id given again after a restart of the database server).
+            return ['known' => false, 'starttime' => false, 'generation' => null];
+        }
         unset(self::$started[$attemptid]);
 
         $cache = attempt_cache::cache();
@@ -88,9 +171,23 @@ final class start_compensation {
     }
 
     /**
+     * The activity and the person of a start, from the host's attempt row.
+     *
+     * @param \stdClass|null $row
+     * @return string|null 'instance:user', null when not given
+     */
+    private static function identity(?\stdClass $row): ?string {
+        if ($row === null || !isset($row->instance, $row->userid)) {
+            return null;
+        }
+        return (int) $row->instance . ':' . (int) $row->userid;
+    }
+
+    /**
      * Forgets every record - for tests.
      */
     public static function reset(): void {
         self::$started = [];
+        self::$fault = null;
     }
 }
