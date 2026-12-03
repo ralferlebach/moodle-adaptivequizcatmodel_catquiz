@@ -150,7 +150,9 @@ final class lifecycle_race_test extends advanced_testcase {
 
     /**
      * A deletion of the activity while an attempt starts with the CAT model's callback waits for the start and leaves
-     * nothing of either.
+     * nothing of either. Host #27 (re-audit 02.12.2026): when the start's request still runs its phase once the
+     * deletion holds the activity, the deletion deletes nothing (attemptbusy) and the start goes on whole; run again
+     * after it, the deletion leaves nothing.
      */
     public function test_deleting_the_activity_during_a_start_leaves_nothing(): void {
         global $DB;
@@ -195,7 +197,14 @@ final class lifecycle_race_test extends advanced_testcase {
         $this->assertArrayHasKey('ok', $answers[1], json_encode($answers));
         // Seen on PostgreSQL; on MariaDB without the right PROCESS not observable (then the pause of the fixture).
         $this->assertContains($answers[0]['ok']['handshake'], ['seen', 'unobservable'], 'The deletion did not wait.');
-        $this->assertTrue($answers[1]['ok']['deleted'], json_encode($answers));
+        if (!$answers[1]['ok']['deleted']) {
+            $this->assertSame('attemptbusy', $answers[1]['ok']['error'] ?? null, json_encode($answers));
+            $this->assertSame('first', $answers[0]['ok']['result'], 'The start went on whole: ' . json_encode($answers));
+            $this->assertSame(1, $this->held($scenario->userid)['hostattempts']);
+            $this->assertSame(1, $this->held($scenario->userid)['catattempts']);
+            adaptivequiz_delete_instance($scenario->adaptivequiz->id);
+            $this->assertFalse($DB->record_exists('adaptivequiz', ['id' => $scenario->adaptivequiz->id]));
+        }
         $this->assertSame(
             ['hostattempts' => 0, 'catattempts' => 0, 'progress' => 0, 'params' => 0],
             $this->held($scenario->userid),
