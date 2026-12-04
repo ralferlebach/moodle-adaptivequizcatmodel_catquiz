@@ -1,5 +1,25 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120402 (04.12.2026; Nacharbeitsauftrag nach finaler CI vom 04.12.2026, 20:11)
+
+- **#13 AK02 – zweite Verbindung frisch und zur Primärdatenbank:** `start_compensation::committed_view()` öffnete die
+  zweite Verbindung mit `$CFG->dboptions`, wie sie sind. Mit einer Lese-Replica (`readonly`) gehen die Lesezugriffe einer
+  Verbindung, die nichts geschrieben hat, an die Replica; hängt sie nach, fehlt ihr ein committeter Start, und er würde
+  fälschlich zurückgenommen. Eine persistente Verbindung (`dbpersist`) mit gleichen Parametern kann die des Requests
+  selbst sein, die ihre offene Transaktion sieht. Jetzt ohne beide Optionen (`committed_view_options()`), sonst wie die
+  Site. Test `test_the_second_connection_reads_the_primary_fresh` (Zahn: ohne das Entfernen rot).
+- **#13 AK02 – Lesefehler:** neue Fehler-Naht `settle:read` vor jedem Lesezugriff. Belegt
+  (`test_a_failed_read_at_the_shutdown_takes_back_no_committed_start`): Was vor dem Fehler entschieden war, bleibt
+  entschieden; ein committeter Start wird nicht zurückgenommen; die Exception erreicht `core_shutdown_manager`, der sie
+  protokolliert und Rollback und Sitzungsschluss trotzdem ausführt (`catch (Throwable)` je Shutdown-Funktion).
+- **#13 AK02 – unentschiedener Zustand ist folgenlos (Nachweis, keine Codeänderung):** Was ein unentschiedener Start
+  hinterlässt, ist nur Sitzungs-Cache: die Startzeit unter einer Versuchs-ID ohne Zeile (gelesen nur vom Feedback eines
+  bestehenden Versuchs; ein neuer Start derselben ID schreibt per `set()`), und eine Erneuerung der Fragestatistik, die
+  den Eintrag der alten Generation schon gelöscht hat – rückgängig gemacht oder nicht, die Statistik kommt bei der
+  nächsten Nutzung aus der Datenbank, wie nach jedem regulären Start. Keine Datenbankzeile: Versuch und CAT-Parameter
+  gehen mit der Transaktion. `test_without_a_second_connection_the_shutdown_decides_nothing` prüft jetzt auch den
+  Folgezustand: kein Versuch, keine CAT-Parameter, Statistik = Datenbank, ein neuer Start mit eigener ID und Startzeit.
+
 ## Interne Version 2026120401 (04.12.2026; konsolidierter Nacharbeitsauftrag vom 04.12.2026)
 
 - **#13 AK01 – gespeichertes CAT-Modell:** `attempt_start::require_host()` prüft das CAT-Modell der Aktivität jetzt

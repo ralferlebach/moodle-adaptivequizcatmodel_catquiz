@@ -44,7 +44,8 @@ final class start_compensation {
     /** @var bool Whether settle() runs at the end of this request. */
     private static bool $settling = false;
 
-    /** @var \Closure|null A fault of a test at a step ('params', 'caches:before', 'caches:after', 'shutdown:connection'). */
+    /** @var \Closure|null A fault of a test at a step ('params', 'caches:before', 'caches:after', 'shutdown:connection',
+     *       'settle:read'). */
     private static ?\Closure $fault = null;
 
     /**
@@ -123,7 +124,16 @@ final class start_compensation {
      * - a start rolled back earlier in the request: not committed, taken back - also when another transaction is open;
      * - a committed start, even one the open transaction deletes: kept, the rollback brings its row back.
      * No internal of moodle_database is read. When the second connection cannot be opened, nothing is decided (as
-     * before) and a debugging message says so.
+     * before) and a debugging message says so. When a read through it fails, the starts decided before stay decided
+     * and the rest stays undecided; the exception reaches core_shutdown_manager, which logs it and goes on with the
+     * rollback and the session (re-audit 04.12.2026, 20:11). A committed start is never taken back on a failure.
+     *
+     * What an undecided start leaves behind is session cache only, and it has no effect (re-audit 04.12.2026, 20:11):
+     * - its start time sits under the key of an attempt id that has no row; only the feedback of an existing attempt
+     *   reads that key, and a new start of that id writes its own (set(), not add());
+     * - its renewal of the question statistics deleted the entry of the old generation; undone or not, the
+     *   statistics are read from the database at their next use - as after every regular start.
+     * No database row is involved: the attempt row and its CAT parameters go with the transaction.
      *
      * @param bool $atshutdown true when called by the shutdown of the request
      * @return array attempt id => what abort() took back, for the starts taken back
@@ -167,6 +177,7 @@ final class start_compensation {
                 [$instance, $userid] = explode(':', $set['identity']);
                 $conditions += ['instance' => (int) $instance, 'userid' => (int) $userid];
             }
+            self::step('settle:read');
             if ($db->record_exists('adaptivequiz_attempt', $conditions)) {
                 unset(self::$started[$attemptid]);
                 continue;
@@ -177,7 +188,8 @@ final class start_compensation {
     }
 
     /**
-     * A second connection to the database of the site, for its committed rows - opened as Moodle opens its own.
+     * A second connection to the database of the site, for its committed rows - opened as Moodle opens its own, but
+     * fresh and to the primary (committed_view_options()).
      *
      * @return \moodle_database|null null when it cannot be opened
      */
@@ -186,13 +198,28 @@ final class start_compensation {
         try {
             self::step('shutdown:connection');
             $db = \moodle_database::get_driver_instance($CFG->dbtype, $CFG->dblibrary);
-            $db->connect($CFG->dbhost, $CFG->dbuser, $CFG->dbpass, $CFG->dbname, $CFG->prefix, $CFG->dboptions ?? []);
+            $options = self::committed_view_options($CFG->dboptions ?? []);
+            $db->connect($CFG->dbhost, $CFG->dbuser, $CFG->dbpass, $CFG->dbname, $CFG->prefix, $options);
             return $db;
         } catch (\Throwable $e) {
             debugging('start_compensation: no second connection at the shutdown, the starts stay undecided: '
                 . $e->getMessage(), DEBUG_DEVELOPER);
             return null;
         }
+    }
+
+    /**
+     * The options of the second connection (re-audit 04.12.2026, 20:11): the site's, without a read replica and
+     * without a persistent link. A replica ('readonly') gets the reads of a connection that has written nothing, and
+     * may not have a committed row yet - a committed start would be taken back. A persistent link ('dbpersist') with
+     * the same parameters may be the request's own connection, which sees its open transaction.
+     *
+     * @param array $dboptions $CFG->dboptions
+     * @return array
+     */
+    public static function committed_view_options(array $dboptions): array {
+        unset($dboptions['readonly'], $dboptions['dbpersist']);
+        return $dboptions;
     }
 
     /**

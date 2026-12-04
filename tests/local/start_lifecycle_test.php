@@ -503,12 +503,69 @@ final class start_lifecycle_test extends advanced_testcase {
         $this->assertSame($openstart, $this->starttime($open));
         $this->assertSame($generation, catscale::user_question_stats_generation());
 
-        // With the connection back, the same shutdown decides.
-        $this->assertSame(
-            [$open => ['known' => true, 'starttime' => true, 'generation' => true]],
-            start_compensation::settle(true)
-        );
+        // What the undecided start leaves behind has no effect (re-audit 04.12.2026, 20:11). Moodle rolls back; the
+        // start time sits under an id without a row; the statistics come from the database at their next use.
         $DB->force_transaction_rollback();
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $open]));
+        $this->assertFalse($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $open]));
+        $userid = (int) $GLOBALS['USER']->id;
+        $this->assertSame(\local_catquiz\catquiz::get_user_question_stats($userid), catscale::user_question_stats($userid));
+        // The next request of the session starts anew: its own id, its own start time.
+        start_compensation::reset();
+        $next = $this->start($adaptivequiz, clone $row);
+        $this->assertNotSame($open, $next);
+        $this->assertNotFalse($this->starttime($next));
+        $this->assertSame([], start_compensation::settle(), 'The new start is committed and kept.');
+    }
+
+    /**
+     * A failed read through the second connection takes back nothing it has not decided (adapter #13 AK02, re-audit
+     * 04.12.2026, 20:11): the latest start, read before the failure, is taken back; the committed start behind it is
+     * not - it stays recorded, and a later decision keeps it. The exception goes on to core_shutdown_manager.
+     */
+    public function test_a_failed_read_at_the_shutdown_takes_back_no_committed_start(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $kept = $this->start($adaptivequiz, clone $row);
+        $keptstart = $this->starttime($kept);
+        $outer = $DB->start_delegated_transaction();
+        $open = $this->start($adaptivequiz, clone $row);
+        $generation = catscale::user_question_stats_generation();
+
+        $reads = 0;
+        start_compensation::simulate_fault(function (string $step) use (&$reads): void {
+            if ($step === 'settle:read' && ++$reads === 2) {
+                throw new \dml_read_exception('read failed');
+            }
+        });
+        try {
+            start_compensation::settle(true);
+            $this->fail('The failed read reaches the caller.');
+        } catch (\dml_read_exception $e) {
+            $this->assertSame(2, $reads);
+        } finally {
+            start_compensation::simulate_fault(null);
+        }
+        $this->assertFalse($this->starttime($open), 'The latest start was decided before the failure.');
+        $this->assertSame($generation - 1, catscale::user_question_stats_generation());
+        $this->assertSame($keptstart, $this->starttime($kept), 'The committed start is not taken back.');
+
+        $DB->force_transaction_rollback();
+        $this->assertSame([], start_compensation::settle(), 'Decided later, the committed start is kept.');
+        $this->assertSame($keptstart, $this->starttime($kept));
+    }
+
+    /**
+     * The second connection reads the primary, fresh (adapter #13 AK02, re-audit 04.12.2026, 20:11): without the read
+     * replica and the persistent link of the site's options, the rest as the site has it. RED before: the site's options
+     * went as they are - a replica behind could take back a committed start.
+     */
+    public function test_the_second_connection_reads_the_primary_fresh(): void {
+        $options = ['dbport' => 5433, 'connecttimeout' => 5, 'dbpersist' => true,
+            'readonly' => ['instance' => [['dbhost' => 'replica']], 'latency' => 0.5]];
+        $this->assertSame(['dbport' => 5433, 'connecttimeout' => 5], start_compensation::committed_view_options($options));
+        $this->assertSame([], start_compensation::committed_view_options([]));
     }
 
     /**
