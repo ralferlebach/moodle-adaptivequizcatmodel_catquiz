@@ -91,18 +91,22 @@ final class start_compensation {
         } finally {
             $after = $readable ? catscale::user_question_stats_generation() : null;
             $startafter = $cache->get($key);
+            $outermost = self::outermost_transaction();
             self::$started[$attemptid] = [
                 // Only a start time this start wrote is taken back later.
                 'starttime' => ($startafter !== false && $startafter !== $startbefore) ? $startafter : false,
                 // Only a renewal by this start, one step up, is taken back later.
                 'generation' => ($before !== null && $after === $before + 1) ? $after : null,
                 'identity' => self::identity($row),
+                // The outermost transaction the start ran in; held weakly, it never keeps a finished one alive.
+                'transaction' => $outermost === null ? null : \WeakReference::create($outermost),
             ];
             // A transaction around the host's may still roll the start back after the host committed its own part;
-            // then no abort callback comes. At the end of the request settle() looks (re-audit 02.12.2026).
+            // then no abort callback comes. At the end of the request settle() looks (re-audit 02.12.2026); a
+            // transaction still open then is rolled back by the shutdown right after (adapter #13 AK02, 03.12.2026).
             if (!self::$settling && !(defined('PHPUNIT_TEST') && PHPUNIT_TEST)) {
                 self::$settling = true;
-                \core_shutdown_manager::register_function([self::class, 'settle']);
+                \core_shutdown_manager::register_function([self::class, 'settle'], [true]);
             }
         }
     }
@@ -111,14 +115,31 @@ final class start_compensation {
      * At the end of the request: a recorded start whose attempt row is not there - rolled back by a transaction around
      * the host's, which calls no abort - is taken back as abort() does; a start whose row is there is forgotten.
      *
-     * While a transaction is still open nothing is decided (its outcome is not known here) and nothing changed.
+     * While a transaction is still open, its outcome is not known - except at the shutdown of the request: Moodle's
+     * shutdown rolls a transaction still open back right after the shutdown functions (core_shutdown_manager). Then
+     * exactly the starts that ran inside that transaction are taken back (adapter #13 AK02, re-audit 03.12.2026: before,
+     * their start time and renewal outlived the rollback). Starts of other, finished transactions are left as they are
+     * until no transaction is open - the open one may still change what their rows look like.
      *
+     * @param bool $atshutdown true when called by the shutdown of the request
      * @return array attempt id => what abort() took back, for the starts taken back
      */
-    public static function settle(): array {
+    public static function settle(bool $atshutdown = false): array {
         global $DB;
         $settled = [];
-        if (!self::$started || $DB->is_transaction_started()) {
+        if (!self::$started) {
+            return $settled;
+        }
+        if ($DB->is_transaction_started()) {
+            $open = $atshutdown ? self::outermost_transaction() : null;
+            if ($open === null) {
+                return $settled;
+            }
+            foreach (self::$started as $attemptid => $set) {
+                if ($set['transaction'] !== null && $set['transaction']->get() === $open) {
+                    $settled[$attemptid] = self::abort($attemptid);
+                }
+            }
             return $settled;
         }
         foreach (self::$started as $attemptid => $set) {
@@ -181,6 +202,28 @@ final class start_compensation {
             return null;
         }
         return (int) $row->instance . ':' . (int) $row->userid;
+    }
+
+    /**
+     * The outermost open delegated transaction of the database - the one whose end decides about everything inside.
+     *
+     * Moodle has no public accessor for it; the list is read without changing it. Without the list (another database
+     * class) null: settle() then decides only when no transaction is open, as before.
+     *
+     * @return \moodle_transaction|null
+     */
+    private static function outermost_transaction(): ?\moodle_transaction {
+        global $DB;
+        if (!$DB->is_transaction_started()) {
+            return null;
+        }
+        try {
+            $list = (new \ReflectionProperty(\moodle_database::class, 'transactions'))->getValue($DB);
+        } catch (\ReflectionException $e) {
+            return null;
+        }
+        $first = is_array($list) ? reset($list) : false;
+        return $first instanceof \moodle_transaction ? $first : null;
     }
 
     /**

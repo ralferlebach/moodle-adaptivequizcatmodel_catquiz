@@ -179,7 +179,7 @@ final class start_lifecycle_test extends advanced_testcase {
         $this->preventResetByRollback();
         $course = $this->getDataGenerator()->create_course();
         $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
-            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+            'catmodel' => 'catquiz', 'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
         $before = catscale::user_question_stats_generation();
         $row = (object) ['instance' => $adaptivequiz->id, 'userid' => 2, 'attemptstate' => attempt_state::IN_PROGRESS,
             'attemptstopcriteria' => '', 'questionsattempted' => 0, 'difficultysum' => 0, 'standarderror' => 999,
@@ -223,7 +223,7 @@ final class start_lifecycle_test extends advanced_testcase {
     private function start_row(): array {
         $course = $this->getDataGenerator()->create_course();
         $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id,
-            'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
+            'catmodel' => 'catquiz', 'attemptfeedbackeditor' => ['text' => '', 'format' => FORMAT_MOODLE]]);
         $row = (object) ['instance' => $adaptivequiz->id, 'userid' => 2, 'attemptstate' => attempt_state::IN_PROGRESS,
             'attemptstopcriteria' => '', 'questionsattempted' => 0, 'difficultysum' => 0, 'standarderror' => 999,
             'measure' => 0, 'timecreated' => time(), 'timemodified' => time()];
@@ -387,6 +387,178 @@ final class start_lifecycle_test extends advanced_testcase {
         $this->assertSame([], start_compensation::settle());
         $this->assertNotFalse($this->starttime($kept));
         $this->assertSame(['known' => false, 'starttime' => false, 'generation' => null], start_compensation::abort($kept));
+    }
+
+    /**
+     * The end of the request with the caller's transaction still open (adapter #13 AK02, re-audit 03.12.2026).
+     *
+     * Moodle's shutdown rolls an open transaction back right after the shutdown functions. settle(true) takes back
+     * exactly the starts inside that transaction - start time and renewal - and leaves alone what is not its own: a
+     * start committed before, and a start of another transaction that has already ended (decided once no transaction
+     * is open). RED before: settle() returned without a decision while a transaction was open, the start time and the
+     * renewal of the rolled-back start outlived the request.
+     */
+    public function test_a_start_inside_a_transaction_open_at_the_end_of_the_request_is_taken_back(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $before = catscale::user_question_stats_generation();
+
+        // A start committed before: someone else's state for what follows.
+        $kept = $this->start($adaptivequiz, clone $row);
+        $keptstart = $this->starttime($kept);
+        $this->assertNotFalse($keptstart);
+        $this->assertSame($before + 1, catscale::user_question_stats_generation());
+
+        // A start inside a transaction that is rolled back before the end of the request (decided later).
+        $earlier = $DB->start_delegated_transaction();
+        $gone = $this->start($adaptivequiz, clone $row);
+        try {
+            $earlier->rollback(new \RuntimeException('rolled back earlier'));
+        } catch (\RuntimeException $e) {
+            $this->assertSame('rolled back earlier', $e->getMessage());
+        }
+
+        // A start inside the caller's transaction, still open at the end of the request.
+        $outer = $DB->start_delegated_transaction();
+        $open = $this->start($adaptivequiz, clone $row);
+        $this->assertNotFalse($this->starttime($open));
+        $generation = catscale::user_question_stats_generation();
+
+        $this->assertSame([], start_compensation::settle(), 'Outside the shutdown the outcome is not known.');
+        $this->assertSame(
+            [$open => ['known' => true, 'starttime' => true, 'generation' => true]],
+            start_compensation::settle(true),
+            'At the shutdown exactly the start inside the open transaction is taken back.'
+        );
+        $this->assertFalse($this->starttime($open));
+        $this->assertSame($generation - 1, catscale::user_question_stats_generation(), 'Its renewal only.');
+        $this->assertSame($keptstart, $this->starttime($kept), 'The committed start keeps its start time.');
+        $this->assertNotFalse($this->starttime($gone), 'The start of another transaction is not decided yet.');
+        $this->assertSame([], start_compensation::settle(true), 'Once.');
+
+        // What the shutdown does next: the open transaction is rolled back.
+        $DB->force_transaction_rollback();
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $open]));
+        $this->assertFalse($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $open]));
+        $this->assertTrue($DB->record_exists('adaptivequiz_attempt', ['id' => $kept]));
+        $this->assertTrue($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $kept]));
+
+        // No transaction open: the start of the ended transaction is decided, the committed one forgotten.
+        $this->assertSame(
+            [$gone => ['known' => true, 'starttime' => true, 'generation' => true]],
+            start_compensation::settle(true)
+        );
+        $this->assertFalse($this->starttime($gone));
+        $this->assertSame($before + 1, catscale::user_question_stats_generation(), 'Only the kept renewal is left.');
+        $this->assertSame($keptstart, $this->starttime($kept));
+        $this->assertSame([], start_compensation::settle(true));
+    }
+
+    /**
+     * A repeated create callback for the same attempt changes nothing (adapter #13 AK01): no second row of CAT
+     * parameters, no second setup of the caches - in the same transaction and in a later request. RED before:
+     * create_new_for_attempt() wrote a row per call and the setup renewed the statistics again.
+     */
+    public function test_a_repeated_create_callback_changes_nothing(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $before = catscale::user_question_stats_generation();
+        $call = function (stdClass $inserted) use ($adaptivequiz): void {
+            $host = $this->createMock(attempt::class);
+            $host->method('get_attempt')->willReturn($inserted);
+            adaptivequizcatmodel_catquiz_post_create_attempt_callback($adaptivequiz, $host);
+        };
+
+        // Twice inside the start's own transaction.
+        $first = clone $row;
+        lifecycle::initialize($first, function (stdClass $inserted) use ($call): void {
+            $call($inserted);
+            $call($inserted);
+        });
+        $id = (int) $first->id;
+        $start = $this->starttime($id);
+        $this->assertNotFalse($start);
+        $this->assertSame(1, $DB->count_records('adaptivequiz_cat_params', ['attempt' => $id]));
+        $this->assertSame($before + 1, catscale::user_question_stats_generation());
+
+        // Again in a later request, after the start was committed.
+        start_compensation::reset();
+        $this->waitForSecond();
+        $call($DB->get_record('adaptivequiz_attempt', ['id' => $id]));
+        $this->assertSame(1, $DB->count_records('adaptivequiz_cat_params', ['attempt' => $id]));
+        $this->assertSame($before + 1, catscale::user_question_stats_generation());
+        $this->assertSame($start, $this->starttime($id), 'The start time does not move.');
+        $this->assertSame(
+            ['known' => false, 'starttime' => false, 'generation' => null],
+            start_compensation::abort($id),
+            'The repetition recorded nothing to take back.'
+        );
+    }
+
+    /**
+     * The attempts a create callback must not set up anything for (adapter #13 AK01).
+     *
+     * @return array name => [what is wrong]
+     */
+    public static function foreign_starts(): array {
+        return [
+            'no attempt row' => ['missing'],
+            'another activity' => ['activity'],
+            'another person' => ['person'],
+            'another CAT model' => ['catmodel'],
+            'not in progress' => ['state'],
+        ];
+    }
+
+    /**
+     * A create callback for an attempt that is not the host's attempt of this activity, person and CAT model is a
+     * technical error before anything is written (adapter #13 AK01). RED before: it wrote CAT parameters for any id.
+     *
+     * @param string $wrong
+     * @dataProvider foreign_starts
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('foreign_starts')]
+    public function test_the_create_callback_sets_up_nothing_for_an_attempt_that_is_not_the_hosts(string $wrong): void {
+        global $DB;
+        [$adaptivequiz, $row] = $this->start_row();
+        $row->id = (int) $DB->insert_record('adaptivequiz_attempt', $row);
+        $named = $adaptivequiz;
+        switch ($wrong) {
+            case 'missing':
+                $DB->delete_records('adaptivequiz_attempt', ['id' => $row->id]);
+                break;
+            case 'activity':
+                [$named] = $this->start_row();
+                break;
+            case 'person':
+                $row->userid = (int) $row->userid + 1;
+                break;
+            case 'catmodel':
+                $named = clone $adaptivequiz;
+                $named->catmodel = '';
+                break;
+            case 'state':
+                $DB->set_field('adaptivequiz_attempt', 'attemptstate', attempt_state::COMPLETED, ['id' => $row->id]);
+                break;
+        }
+        $before = catscale::user_question_stats_generation();
+        $host = $this->createMock(attempt::class);
+        $host->method('get_attempt')->willReturn($row);
+        try {
+            adaptivequizcatmodel_catquiz_post_create_attempt_callback($named, $host);
+            $this->fail('The callback set up a start for an attempt that is not the host\'s.');
+        } catch (\coding_exception $e) {
+            $this->assertStringContainsString("attempt {$row->id}", $e->getMessage());
+        }
+        $this->assertSame(0, $DB->count_records('adaptivequiz_cat_params', ['attempt' => $row->id]));
+        $this->assertFalse($this->starttime((int) $row->id));
+        $this->assertSame($before, catscale::user_question_stats_generation());
+        $this->assertSame(
+            ['known' => false, 'starttime' => false, 'generation' => null],
+            start_compensation::abort((int) $row->id)
+        );
     }
 
     /**

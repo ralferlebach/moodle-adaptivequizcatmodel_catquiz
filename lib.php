@@ -23,7 +23,6 @@
  */
 
 use local_catquiz\catquiz_handler;
-use local_catquiz\local\attempt\cat_model_params;
 use mod_adaptivequiz\local\attempt;
 
 /**
@@ -37,17 +36,26 @@ use mod_adaptivequiz\local\attempt;
 function adaptivequizcatmodel_catquiz_post_create_attempt_callback(stdClass $adaptivequiz, attempt $attempt): void {
     $row = $attempt->get_attempt();
     $attemptid = (int) $row->id;
+    // Adapter #13 AK01: only for the host's attempt of this activity, person and CAT model - checked against the
+    // database before anything is written.
+    \adaptivequizcatmodel_catquiz\local\attempt_start::require_host($adaptivequiz, $row);
     // The request that creates the attempt belongs to it (adapter #6): its trace is written even when the first
     // item is never selected.
     adaptivequizcatmodel_catquiz_trace_attempt($attemptid, 0);
     $meta = ['attemptid' => $attemptid];
     // The share of this sub-plugin in the timeline of CATquiz, where it has one (adapter #6).
     adaptivequizcatmodel_catquiz_span('adapter:post_create_attempt', function () use ($attemptid, $meta, $row) {
-        adaptivequizcatmodel_catquiz_span(
+        // Adapter #13 AK01: once. A repeated callback finds the parameters of the start and changes nothing - no
+        // second row, no second setup of the caches (which would renew the statistics and move the start time).
+        $created = adaptivequizcatmodel_catquiz_span(
             'adapter:create_new_for_attempt',
-            fn() => cat_model_params::create_new_for_attempt($attemptid),
+            fn() => \adaptivequizcatmodel_catquiz\local\attempt_start::params_once($attemptid),
             $meta
         );
+        if (!$created) {
+            adaptivequizcatmodel_catquiz_note('repeated', true);
+            return;
+        }
         \adaptivequizcatmodel_catquiz\local\start_compensation::step('params');
         // The attempt goes along (local_catquiz #146): only its own state is set up, the other attempts of
         // the session keep theirs. An older CATquiz takes no argument and ignores it.

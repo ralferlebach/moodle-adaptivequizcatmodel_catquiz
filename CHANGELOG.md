@@ -1,5 +1,28 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120400 (04.12.2026; Nacharbeitsauftrag vom 04.12.2026)
+
+- **#13 AK01 – Start nur für den Versuch des Hosts, und nur einmal:** `post_create_attempt_callback` liest den Versuch
+  aus der Datenbank, bevor es etwas schreibt (`local\attempt_start::require_host()`). Der Versuch muss existieren, in
+  Bearbeitung sein, zur genannten Aktivität und zur Person der Zeile gehören, und die Aktivität muss dieses CAT-Modell
+  nutzen. Sonst wirft der Callback einen technischen Fehler, und der Host rollt den Start zurück.
+  `attempt_start::params_once()` legt die CAT-Parameter nur an, wenn es keine gibt. Ein wiederholter Callback findet
+  sie und ändert nichts: keine zweite Zeile, keine zweite Einrichtung der Caches, die Startzeit bleibt. Ohne Sperre
+  und ohne Index, weil die Zeile eines Starts nur in dessen eigener Transaktion sichtbar ist.
+- **#13 AK02 – Rollback am Ende des Requests:** Ist am Ende des Requests noch eine Transaktion offen, rollt Moodle sie
+  direkt nach den Shutdown-Funktionen zurück (`core_shutdown_manager`). `start_compensation::settle(true)` nimmt dann
+  genau die Starts zurück, die in dieser Transaktion liefen: Startzeit und Erneuerung der Statistik. Ein vorher
+  committeter Start und Starts anderer, beendeter Transaktionen bleiben unberührt; Letztere werden entschieden, sobald
+  keine Transaktion mehr offen ist. Vorher blieben Startzeit und Erneuerung über den Rollback hinaus stehen. Die
+  äußerste Transaktion wird beim Start schwach referenziert (`WeakReference`) und am Ende per Identität verglichen.
+- **Tests (`start_lifecycle_test`):**
+  - `test_a_repeated_create_callback_changes_nothing`;
+  - `test_the_create_callback_sets_up_nothing_for_an_attempt_that_is_not_the_hosts` mit fünf Fällen: keine Zeile,
+    andere Aktivität, andere Person, anderes CAT-Modell, nicht in Bearbeitung;
+  - `test_a_start_inside_a_transaction_open_at_the_end_of_the_request_is_taken_back`.
+
+  Mit dem alten `lib.php` bzw. `start_compensation.php` rot, mit dem neuen grün (5.1 und 4.5).
+
 ## Interne Version 2026120300 (03.12.2026; Re-Audit vom 02.12.2026)
 
 - **#13 Startkompensation:** `start_compensation::prepare()` erfasst den Start auch, wenn das Setup nach einem
