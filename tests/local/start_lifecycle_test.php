@@ -390,13 +390,13 @@ final class start_lifecycle_test extends advanced_testcase {
     }
 
     /**
-     * The end of the request with the caller's transaction still open (adapter #13 AK02, re-audit 03.12.2026).
+     * The end of the request with the caller's transaction still open (adapter #13 AK02, re-audits 03./04.12.2026).
      *
-     * Moodle's shutdown rolls an open transaction back right after the shutdown functions. settle(true) takes back
-     * exactly the starts inside that transaction - start time and renewal - and leaves alone what is not its own: a
-     * start committed before, and a start of another transaction that has already ended (decided once no transaction
-     * is open). RED before: settle() returned without a decision while a transaction was open, the start time and the
-     * renewal of the rolled-back start outlived the request.
+     * Moodle's shutdown rolls an open transaction back right after the shutdown functions, then writes the session.
+     * settle(true) decides by the committed rows (a second connection): the start inside the open transaction and a
+     * start rolled back earlier in the request are taken back - start time and renewal, the latest first -, a start
+     * committed before is kept. RED before (03.12.): nothing was decided while a transaction was open. RED before
+     * (04.12.): the start rolled back earlier stayed undecided until the end of the request.
      */
     public function test_a_start_inside_a_transaction_open_at_the_end_of_the_request_is_taken_back(): void {
         global $DB;
@@ -410,7 +410,7 @@ final class start_lifecycle_test extends advanced_testcase {
         $this->assertNotFalse($keptstart);
         $this->assertSame($before + 1, catscale::user_question_stats_generation());
 
-        // A start inside a transaction that is rolled back before the end of the request (decided later).
+        // A start inside a transaction that is rolled back before the end of the request.
         $earlier = $DB->start_delegated_transaction();
         $gone = $this->start($adaptivequiz, clone $row);
         try {
@@ -423,18 +423,21 @@ final class start_lifecycle_test extends advanced_testcase {
         $outer = $DB->start_delegated_transaction();
         $open = $this->start($adaptivequiz, clone $row);
         $this->assertNotFalse($this->starttime($open));
-        $generation = catscale::user_question_stats_generation();
+        $this->assertSame($before + 3, catscale::user_question_stats_generation());
 
         $this->assertSame([], start_compensation::settle(), 'Outside the shutdown the outcome is not known.');
         $this->assertSame(
-            [$open => ['known' => true, 'starttime' => true, 'generation' => true]],
+            [
+                $open => ['known' => true, 'starttime' => true, 'generation' => true],
+                $gone => ['known' => true, 'starttime' => true, 'generation' => true],
+            ],
             start_compensation::settle(true),
-            'At the shutdown exactly the start inside the open transaction is taken back.'
+            'At the shutdown every start that is not committed is taken back, the latest first.'
         );
         $this->assertFalse($this->starttime($open));
-        $this->assertSame($generation - 1, catscale::user_question_stats_generation(), 'Its renewal only.');
+        $this->assertFalse($this->starttime($gone));
+        $this->assertSame($before + 1, catscale::user_question_stats_generation(), 'Only the kept renewal is left.');
         $this->assertSame($keptstart, $this->starttime($kept), 'The committed start keeps its start time.');
-        $this->assertNotFalse($this->starttime($gone), 'The start of another transaction is not decided yet.');
         $this->assertSame([], start_compensation::settle(true), 'Once.');
 
         // What the shutdown does next: the open transaction is rolled back.
@@ -443,16 +446,69 @@ final class start_lifecycle_test extends advanced_testcase {
         $this->assertFalse($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $open]));
         $this->assertTrue($DB->record_exists('adaptivequiz_attempt', ['id' => $kept]));
         $this->assertTrue($DB->record_exists('adaptivequiz_cat_params', ['attempt' => $kept]));
+        $this->assertSame([], start_compensation::settle(true));
+        $this->assertSame($keptstart, $this->starttime($kept));
+    }
 
-        // No transaction open: the start of the ended transaction is decided, the committed one forgotten.
+    /**
+     * A committed start whose row the open transaction deletes is kept at the shutdown (adapter #13 AK02, re-audit
+     * 04.12.2026): the rollback brings the row back, so nothing of the start is taken back - its own connection does
+     * not see the row, the committed view does.
+     */
+    public function test_a_committed_start_deleted_by_the_open_transaction_is_kept(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $kept = $this->start($adaptivequiz, clone $row);
+        $keptstart = $this->starttime($kept);
+        $generation = catscale::user_question_stats_generation();
+
+        $outer = $DB->start_delegated_transaction();
+        $DB->delete_records('adaptivequiz_attempt', ['id' => $kept]);
+        $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $kept]));
+        $this->assertSame([], start_compensation::settle(true));
+        $this->assertSame($keptstart, $this->starttime($kept));
+        $this->assertSame($generation, catscale::user_question_stats_generation());
+
+        $DB->force_transaction_rollback();
+        $this->assertTrue($DB->record_exists('adaptivequiz_attempt', ['id' => $kept]));
+    }
+
+    /**
+     * Without a second connection the shutdown decides nothing and says so (adapter #13 AK02, re-audit 04.12.2026): a
+     * start whose outcome cannot be known keeps what it set - taking back blindly could take back a committed start.
+     */
+    public function test_without_a_second_connection_the_shutdown_decides_nothing(): void {
+        global $DB;
+        $this->preventResetByRollback();
+        [$adaptivequiz, $row] = $this->start_row();
+        $outer = $DB->start_delegated_transaction();
+        $open = $this->start($adaptivequiz, clone $row);
+        $openstart = $this->starttime($open);
+        $generation = catscale::user_question_stats_generation();
+
+        // The second connection fails (the fault seam of the class; a real failed connect adds the driver's own
+        // debugging and warning, which differ between Moodle versions).
+        start_compensation::simulate_fault(function (string $step): void {
+            if ($step === 'shutdown:connection') {
+                throw new \dml_connection_exception('no second connection');
+            }
+        });
+        try {
+            $this->assertSame([], start_compensation::settle(true));
+        } finally {
+            start_compensation::simulate_fault(null);
+        }
+        $this->assertDebuggingCalled();
+        $this->assertSame($openstart, $this->starttime($open));
+        $this->assertSame($generation, catscale::user_question_stats_generation());
+
+        // With the connection back, the same shutdown decides.
         $this->assertSame(
-            [$gone => ['known' => true, 'starttime' => true, 'generation' => true]],
+            [$open => ['known' => true, 'starttime' => true, 'generation' => true]],
             start_compensation::settle(true)
         );
-        $this->assertFalse($this->starttime($gone));
-        $this->assertSame($before + 1, catscale::user_question_stats_generation(), 'Only the kept renewal is left.');
-        $this->assertSame($keptstart, $this->starttime($kept));
-        $this->assertSame([], start_compensation::settle(true));
+        $DB->force_transaction_rollback();
     }
 
     /**
@@ -508,6 +564,7 @@ final class start_lifecycle_test extends advanced_testcase {
             'another activity' => ['activity'],
             'another person' => ['person'],
             'another CAT model' => ['catmodel'],
+            'another CAT model as stored' => ['storedcatmodel'],
             'not in progress' => ['state'],
         ];
     }
@@ -538,6 +595,9 @@ final class start_lifecycle_test extends advanced_testcase {
             case 'catmodel':
                 $named = clone $adaptivequiz;
                 $named->catmodel = '';
+                break;
+            case 'storedcatmodel':
+                $DB->set_field('adaptivequiz', 'catmodel', '', ['id' => $adaptivequiz->id]);
                 break;
             case 'state':
                 $DB->set_field('adaptivequiz_attempt', 'attemptstate', attempt_state::COMPLETED, ['id' => $row->id]);

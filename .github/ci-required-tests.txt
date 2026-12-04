@@ -9,4 +9,5 @@ scale_set_complete_replay_test       # engine #172, #174, host #23
 global_scale_running_estimate_test   # engine #174 AK9/DoD7; DoD3 root and primary apart, grade, completion, idempotent end
 trace_test                           # host #17
 start_lifecycle_test                 # adapter #13, host #27
+start_shutdown_test                  # adapter #13 AK02 (Shutdown-Vertrag)
 lifecycle_race_test                  # adapter #13, host #27 real processes with the real CAT model
