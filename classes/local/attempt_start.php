@@ -23,14 +23,21 @@ use local_catquiz\local\attempt\cat_model_params;
  *
  * post_create_attempt_callback gets an activity and an attempt from the host. The host calls it once per start, under
  * its creation lock and in the transaction of the start - but the callback does not rely on that:
- * - require_host() reads the attempt back from the database. It has to exist, be in progress, belong to the activity
- *   the callback names and to the person of the row, and the activity has to use this CAT model. Anything else is a
+ * - require_host() reads the attempt and its activity back from the database. The attempt has to exist, be in progress,
+ *   belong to the activity the callback names and to the person of the row; the activity has to use this CAT model -
+ *   as stored, not only in the object the host passes (re-audit 04.12.2026: a stale object). Anything else is a
  *   technical error before anything is written; the host rolls the start back.
  * - params_once() writes the CAT parameters of the attempt only when there are none. A repeated callback finds them
  *   and changes nothing - neither a second row nor a second setup of the caches.
  *
- * No lock and no index: the attempt row of a start is visible only inside its own transaction, so no other request
- * gets past require_host() for it.
+ * No lock and no index of its own (adapter #13 AK01, re-audit 04.12.2026) - the host's contract covers it:
+ * - mod_adaptivequiz creates an attempt only under the lock `adaptivequiz_attemptcreate_<activity>_<user>`
+ *   (classes/local/attempt.php, lifecycle::PERSON_LOCKS), so two starts of one person in one activity never overlap;
+ * - lifecycle::initialize() inserts the row and calls this callback in one delegated transaction: before the commit,
+ *   the row is visible only to that request, so no other request gets past require_host() for it;
+ * - after the commit the host calls post_create_attempt_callback for that attempt no more. Should it ever (or anyone
+ *   else), params_once() finds the parameters and changes nothing (test_a_repeated_create_callback_changes_nothing,
+ *   also in a later request after the commit).
  *
  * @package    adaptivequizcatmodel_catquiz
  * @copyright  2026 onwards Ralf Erlebach
@@ -46,7 +53,8 @@ final class attempt_start {
      * @param \stdClass $adaptivequiz the activity the callback names
      * @param \stdClass $row the attempt row the host gives
      * @return \stdClass the stored attempt row
-     * @throws \coding_exception when the attempt is not the host's attempt of this activity, person and CAT model
+     * @throws \coding_exception when the attempt is not the host's attempt of this activity, person and CAT model (the
+     *      CAT model as passed and as stored)
      */
     public static function require_host(\stdClass $adaptivequiz, \stdClass $row): \stdClass {
         global $DB;
@@ -59,7 +67,7 @@ final class attempt_start {
             $problem = 'the attempt is not one of the activity';
         } else if ((int) $stored->userid !== (int) ($row->userid ?? 0)) {
             $problem = 'the attempt is not one of the person';
-        } else if ((string) ($adaptivequiz->catmodel ?? '') !== self::COMPONENT) {
+        } else if (!self::uses_this_model($adaptivequiz, (int) $stored->instance)) {
             $problem = 'the activity does not use this CAT model';
         } else if ((string) $stored->attemptstate !== 'inprogress') {
             $problem = 'the attempt is not in progress';
@@ -68,6 +76,19 @@ final class attempt_start {
             throw new \coding_exception("post_create_attempt_callback for attempt $id: $problem");
         }
         return $stored;
+    }
+
+    /**
+     * Whether the activity uses this CAT model - in the object the host passes and as stored.
+     *
+     * @param \stdClass $adaptivequiz the activity the callback names
+     * @param int $instance adaptivequiz.id of the stored attempt
+     * @return bool
+     */
+    private static function uses_this_model(\stdClass $adaptivequiz, int $instance): bool {
+        global $DB;
+        return (string) ($adaptivequiz->catmodel ?? '') === self::COMPONENT
+            && (string) $DB->get_field('adaptivequiz', 'catmodel', ['id' => $instance]) === self::COMPONENT;
     }
 
     /**

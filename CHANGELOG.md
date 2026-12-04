@@ -1,5 +1,43 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120401 (04.12.2026; konsolidierter Nacharbeitsauftrag vom 04.12.2026)
+
+- **#13 AK01 – gespeichertes CAT-Modell:** `attempt_start::require_host()` prüft das CAT-Modell der Aktivität jetzt
+  zusätzlich so, wie es gespeichert ist (`adaptivequiz.catmodel`), nicht nur im Objekt, das der Host übergibt. Ein
+  veraltetes Objekt bringt also nichts mehr durch. Für `params_once()` bleibt es ohne eigene Sperre und ohne Index:
+  Der Host legt einen Versuch nur unter der Sperre `adaptivequiz_attemptcreate_<Aktivität>_<Person>` an
+  (`lifecycle::PERSON_LOCKS`), schreibt die Zeile und ruft den Callback in einer Transaktion
+  (`lifecycle::initialize()`) und ruft ihn nach dem Commit nicht mehr. Eine Wiederholung nach dem Commit ändert nichts
+  (`test_a_repeated_create_callback_changes_nothing`).
+- **#13 AK02 – Shutdown ohne Reflection:** `start_compensation` liest kein Internum von `moodle_database` mehr; die
+  `WeakReference` auf die äußerste Transaktion entfällt (Moodle hat dafür keine öffentliche API). Beim Shutdown mit
+  offener Transaktion entscheidet eine zweite, frische Verbindung über die öffentliche Treiber-API: Sie sieht nur
+  committete Zeilen. Nicht committet → zurücknehmen, committet → behalten. Das geschieht in der Shutdown-Funktion,
+  also vor dem Rollback durch Moodle und vor dem Schreiben der Sitzung (`core_shutdown_manager::shutdown_handler`,
+  Moodle 4.5/5.1/5.3). Damit bleibt auch ein früher zurückgerollter Start nicht dauerhaft unkompensiert, wenn danach
+  eine neue Transaktion offen ist. Ein committeter Start, den die offene Transaktion löscht, bleibt erhalten. Lässt
+  sich keine zweite Verbindung öffnen, bleibt es unentschieden, mit Debugging-Meldung. Mehrere Starts werden vom
+  jüngsten an zurückgenommen, weil eine Erneuerung nur als jüngste zurückgenommen werden kann. Fremde Cache-Effekte
+  bleiben unberührt (nur Werte, die der Start selbst gesetzt hat).
+- **Tests:** neuer `start_shutdown_test` – ein eigener PHP-Prozess (`tests/fixtures/start_shutdown_child.php`) endet
+  mit offener Transaktion; geprüft wird der echte Shutdown-Vertrag: Shutdown-Funktionen bei noch offener
+  Transaktion, dann Rollback, am Ende keine Zeile, keine CAT-Parameter, keine Startzeit, Generation wie vorher.
+  `start_lifecycle_test`: Fall „anderes CAT-Modell, wie gespeichert"; `test_a_committed_start_deleted_by_the_open_transaction_is_kept`;
+  `test_without_a_second_connection_the_shutdown_decides_nothing` (Rückfall: unentschieden, mit Debugging-Meldung);
+  der Test zum offenen Ende des Requests prüft jetzt beide nicht committeten Starts. Zahn-Test: Mit der alten Fassung
+  werden die Shutdown-Tests bzw. der neue Fall rot.
+- `.github/ci-required-tests.txt`: `start_shutdown_test` ist Pflicht.
+- **CI-Hänger auf PostgreSQL (Testumgebung, keine Kernänderung):** Die zwei langsamen PG-Zellen des Laufs 47335171334
+  (5.1/8.3 PHPUnit 106 min, 5.2/8.4 76 min; sonst 7–18 min) hängen an `link_functions_calibrated_test::
+  test_backup_and_restore_keep_link_and_snapshot`. Ursache: Autovacuum vakuumiert die zwischen den Tests geleerten Frage-
+  und Tag-Tabellen; danach steht `reltuples = 0` bei `relpages > 0`. Der Planer hält jede für etwa eine Zeile, und die
+  Kernabfrage des Restores (`restore_stepslib.php`, `UPDATE {tag_instance} … IN (SELECT DISTINCT … {backup_ids_temp} …)`)
+  liest dann je Tag die ganze Fragensammlung neu (Nested Loop): lokal 242 s und 246 s je Ausführung, 0 Zeilen geändert,
+  Test 537 s statt 34 s (4.5). Ob eine Zelle das trifft, hängt vom Zeitpunkt des Autovacuums ab. Der Test führt auf
+  PostgreSQL vor dem Restore `ANALYZE` für `question`, `question_versions`, `question_bank_entries` und `tag_instance`
+  aus; ANALYZE zählt in der Transaktion des Tests dessen eigene Zeilen. Im selben Statistik-Zustand: 27 s; mit der
+  alten Fassung nach 300 s abgebrochen. Die Kernabfrage bleibt unverändert.
+
 ## Interne Version 2026120400 (04.12.2026; Nacharbeitsauftrag vom 04.12.2026)
 
 - **#13 AK01 – Start nur für den Versuch des Hosts, und nur einmal:** `post_create_attempt_callback` liest den Versuch
@@ -8,13 +46,15 @@
   nutzen. Sonst wirft der Callback einen technischen Fehler, und der Host rollt den Start zurück.
   `attempt_start::params_once()` legt die CAT-Parameter nur an, wenn es keine gibt. Ein wiederholter Callback findet
   sie und ändert nichts: keine zweite Zeile, keine zweite Einrichtung der Caches, die Startzeit bleibt. Ohne Sperre
-  und ohne Index, weil die Zeile eines Starts nur in dessen eigener Transaktion sichtbar ist.
+  und ohne Index, weil die Zeile eines Starts nur in dessen eigener Transaktion sichtbar ist (in 2026120401 um den
+  Sperrvertrag des Hosts präzisiert).
 - **#13 AK02 – Rollback am Ende des Requests:** Ist am Ende des Requests noch eine Transaktion offen, rollt Moodle sie
   direkt nach den Shutdown-Funktionen zurück (`core_shutdown_manager`). `start_compensation::settle(true)` nimmt dann
   genau die Starts zurück, die in dieser Transaktion liefen: Startzeit und Erneuerung der Statistik. Ein vorher
   committeter Start und Starts anderer, beendeter Transaktionen bleiben unberührt; Letztere werden entschieden, sobald
   keine Transaktion mehr offen ist. Vorher blieben Startzeit und Erneuerung über den Rollback hinaus stehen. Die
-  äußerste Transaktion wird beim Start schwach referenziert (`WeakReference`) und am Ende per Identität verglichen.
+  äußerste Transaktion wird beim Start schwach referenziert (`WeakReference`) und am Ende per Identität verglichen
+  (in 2026120401 ersetzt, siehe oben).
 - **Tests (`start_lifecycle_test`):**
   - `test_a_repeated_create_callback_changes_nothing`;
   - `test_the_create_callback_sets_up_nothing_for_an_attempt_that_is_not_the_hosts` mit fünf Fällen: keine Zeile,

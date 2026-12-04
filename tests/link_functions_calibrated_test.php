@@ -218,6 +218,26 @@ final class link_functions_calibrated_test extends advanced_testcase {
     }
 
     /**
+     * PostgreSQL, test environment only (PG hang of the adapter CI, consolidated re-audit 04.12.2026): the question and
+     * tag tables are emptied between tests; when autovacuum vacuums them then, their statistics say "0 rows" while
+     * the pages stay (pg_class.reltuples 0, relpages > 0). The planner then takes each of them for about one row, and
+     * the core query of the restore that moves the question tags (backup/moodle2/restore_stepslib.php, UPDATE
+     * {tag_instance} ... IN (SELECT DISTINCT ... {backup_ids_temp} ...)) runs as a nested loop that reads the whole
+     * question bank again for every tag: about 4 minutes per category on 5.1, with 0 rows changed. Whether a cell
+     * meets it depends on when autovacuum ran - two of five PostgreSQL cells of run 47335171334. ANALYZE inside the
+     * transaction of the test counts the test's own rows; the core query stays as it is.
+     */
+    private static function analyze_question_tables(): void {
+        global $DB;
+        if ($DB->get_dbfamily() !== 'postgres') {
+            return;
+        }
+        foreach (['question', 'question_versions', 'question_bank_entries', 'tag_instance'] as $table) {
+            $DB->execute('ANALYZE {' . $table . '}');
+        }
+    }
+
+    /**
      * All six link functions on the frozen result of the real attempt; then no grading, and the option not to regrade.
      */
     public function test_the_six_link_functions_on_a_calibrated_attempt(): void {
@@ -335,6 +355,7 @@ final class link_functions_calibrated_test extends advanced_testcase {
         $source = $DB->get_record('adaptivequiz_attempt', ['id' => $attempt->id], '*', MUST_EXIST);
         [$grade] = self::api_grade($record, (int) $scenario->userid);
 
+        self::analyze_question_tables();
         $CFG->backup_file_logger_level = backup::LOG_NONE;
         $bc = new backup_controller(
             backup::TYPE_1COURSE,
