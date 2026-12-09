@@ -1,5 +1,20 @@
 # Changelog – adaptivequizcatmodel_catquiz
 
+## Interne Version 2026120900 (09.12.2026; local_catquiz #64, D64c)
+
+- **Widersprüchliche Antwort von CATquiz als technischer Fehler (local_catquiz #64 D64c):**
+  `catquiz_handler::fetch_question_id()` antwortet `[Frage-ID, "", OK]` oder `[0, Meldung, Status]`. Bisher wurde eine
+  Antwort, die beides sagt, falsch weitergegeben:
+  - `[0, …, OK]` wurde ein regulärer Stop mit dem Code `statusok`.
+  - `[Frage-ID, …, Fehlerstatus]` wurde eine Frage.
+
+  Jetzt wirft `catquiz_item_administration::evaluation_for()` `enginecontractviolation` mit
+  `adapter:contract:<Frage-ID>:<Status>:<Stopcode>`, ohne Stop, ohne Frage, der Versuch bleibt unverändert. Das ist
+  derselbe Weg wie `hostbindingmissing`.
+  - Stop-Vertrag, Bindung und legitime Stop-Regeln bleiben unverändert.
+  - Antworten einer älteren CATquiz-Version ohne Status bleiben wie bisher.
+- **Test:** `engine_contract_test` (5 Fälle; RED auf dem bisherigen Mapping, Zahn).
+
 ## Interne Version 2026120402 (04.12.2026; Nacharbeitsauftrag nach finaler CI vom 04.12.2026, 20:11)
 
 - **#13 AK02 – zweite Verbindung frisch und zur Primärdatenbank:** `start_compensation::committed_view()` öffnete die

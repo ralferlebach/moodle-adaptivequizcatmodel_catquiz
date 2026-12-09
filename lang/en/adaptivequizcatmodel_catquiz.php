@@ -25,6 +25,7 @@
 defined('MOODLE_INTERNAL') || die();
 
 $string['cleanupfailed'] = 'The CATquiz data of {$a->what} could not be deleted. Nothing was deleted: the data is as before and the deletion can run again. Cause: {$a->cause}';
+$string['enginecontractviolation'] = 'CATquiz answered with a question and a status that do not match. Nothing was changed; please open the activity again. If this repeats, tell the teacher.';
 $string['formelementnegative'] = 'Input a positive number from 1 to 999';
 $string['formlowlevelgreaterthan'] = 'Lowest level must be less than highest level';
 $string['highestlevel'] = 'Highest level of difficulty';
