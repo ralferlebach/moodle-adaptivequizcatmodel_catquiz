@@ -121,6 +121,12 @@ final class result_provider_information_test extends advanced_testcase {
         $DB->set_field_select('local_catquiz_items', 'activeparamid', null, "id $insql", $params);
         \cache_helper::purge_by_event('changesintestitems');
         \cache::make('local_catquiz', 'catquiz_item_params')->purge();
+        // Issue local_catquiz #179 AK1: cached data is read under the committed revision of the request. The
+        // change above goes around the writers of CATquiz, so it sets the revisions as a writer does; an older
+        // CATquiz has none.
+        if (class_exists(\local_catquiz\local\data_revision::class)) {
+            \local_catquiz\local\data_revision::purge_by_event('changesintestitems');
+        }
 
         $after = result_service::percentage($score, $l, $u, 'fisher_rao', new link_parameters(
             $l,

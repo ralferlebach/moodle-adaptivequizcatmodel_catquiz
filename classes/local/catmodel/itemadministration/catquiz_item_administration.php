@@ -34,6 +34,9 @@ use stdClass;
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class catquiz_item_administration implements item_administration {
+    /** @var string The status of an answer of CATquiz that carries a question (local_catquiz\local\status::OK). */
+    public const ENGINE_STATUS_OK = 'statusok';
+
     /**
      * @var question_usage_by_activity $quba
      */
@@ -142,7 +145,40 @@ final class catquiz_item_administration implements item_administration {
         } catch (\moodle_exception $e) {
             throw self::session_exception_for($e);
         }
+        return self::evaluation_for($fetched);
+    }
+
+    /**
+     * What the answer of CATquiz means for the host: the next question or a stop.
+     *
+     * The contract of catquiz_handler::fetch_question_id(): a question is [question id, "", status OK], an end
+     * [0, message, status]. An answer that says both - no question and OK, or a question and a status other than OK
+     * - is a technical inconsistency of the engine (local_catquiz #64, D64c): it becomes a technical error, never a
+     * stop of the test and never a question. A stop would end the attempt with a reason it does not have. An older
+     * CATquiz gives no status; its answers stay as they were.
+     *
+     * @param array $fetched the answer of catquiz_handler::fetch_question_id()
+     * @return item_administration_evaluation
+     * @throws \moodle_exception enginecontractviolation, with `adapter:contract:<question id>:<status>:<stop code>`
+     */
+    public static function evaluation_for(array $fetched): item_administration_evaluation {
         [$questionid, $errormessage] = $fetched;
+        $status = isset($fetched[2]) ? (string) $fetched[2] : null;
+        $ok = $status === self::ENGINE_STATUS_OK;
+        if ($status !== null && $status !== '' && (($questionid === 0) === $ok)) {
+            // The stop code the host would have recorded - for the diagnosis only, no stop is made.
+            $code = (string) stop_code::from_status($status);
+            if (function_exists('adaptivequizcatmodel_catquiz_note')) {
+                adaptivequizcatmodel_catquiz_note('contract', "{$questionid}:{$status}");
+            }
+            throw new \moodle_exception(
+                'enginecontractviolation',
+                'adaptivequizcatmodel_catquiz',
+                '',
+                null,
+                "adapter:contract:{$questionid}:{$status}:{$code}"
+            );
+        }
 
         if ($questionid === 0) {
             // Why, as a code (mod_adaptivequiz #20); an older CATquiz gives no status.
